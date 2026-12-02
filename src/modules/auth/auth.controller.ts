@@ -27,7 +27,7 @@ export class AuthController {
   async googleLogin(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const result = await authService.loginWithGoogle(req.body);
-      setAuthCookies(res, result.accessToken, result.refreshToken, 'CUSTOMER');
+      setAuthCookies(res, result.accessToken, result.refreshToken, result.user.role);
       sendSuccess(
         res,
         { user: result.user, accessToken: result.accessToken },

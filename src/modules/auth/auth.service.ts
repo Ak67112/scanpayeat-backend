@@ -401,7 +401,9 @@ export class AuthService {
     if (dto.credential) {
       // Direct GIS Google ID Token verification
       try {
-        const tokenInfoRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${dto.credential}`);
+        const tokenInfoRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${dto.credential}`, {
+          signal: AbortSignal.timeout(10000),
+        });
         if (!tokenInfoRes.ok) {
           throw new Error('Failed to verify Google ID token with Google servers');
         }

@@ -19,6 +19,9 @@ import customerRoutes from './modules/customers/customer.routes';
 
 const app: Application = express();
 
+// Trust Vercel / reverse-proxy X-Forwarded-For headers for rate limiting & IP detection
+app.set('trust proxy', 1);
+
 // Security Headers (disable CSP for Swagger UI)
 app.use(
   helmet({
