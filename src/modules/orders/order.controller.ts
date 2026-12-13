@@ -216,6 +216,29 @@ export class OrderController {
       next(error);
     }
   }
+
+  // Customer: Initiate online Razorpay payment for a pending Dine-In / Counter order
+  async payBill(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const result = await orderService.initiatePayBill(id);
+      sendSuccess(res, result, 'Payment order initialized successfully', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Customer: Submit post-order rating & review
+  async submitReview(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const customerId = req.user?.role === 'CUSTOMER' ? req.user.id : undefined;
+      const review = await orderService.submitOrderReview(id, req.body, customerId);
+      sendSuccess(res, { review }, 'Thank you for your feedback!', 201);
+    } catch (error) {
+      next(error);
+    }
+  }
 }
 
 export const orderController = new OrderController();

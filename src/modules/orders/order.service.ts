@@ -7,7 +7,7 @@ import {
 } from '../../config/razorpay';
 import { env } from '../../config/env';
 import { AppError } from '../../middleware/error.middleware';
-import { CheckoutDto, UpdateOrderStatusDto } from './order.dto';
+import { CheckoutDto, UpdateOrderStatusDto, CreateOrderReviewDto } from './order.dto';
 import { emitNewOrder, emitOrderStatusUpdate } from '../../socket/socket.server';
 import { OrderStatus, PaymentStatus, Prisma, UserRole } from '@prisma/client';
 import { walletService } from '../wallets/wallet.service';
@@ -314,10 +314,19 @@ export class OrderService {
     // 4. Generate unique orderCode
     const orderCode = `ORD${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
 
-    // 5. Branch on Shop's Pay ON / OFF Setting (requireOnlinePayment)
-    const requirePay = shop.requireOnlinePayment !== false;
+    // 5. Branch on Pay ON / OFF & Dine-In Pay-After-Meal
+    // Dine-in orders can always choose COUNTER (pay after meal); Takeaway honors shop.requireOnlinePayment unless explicitly COUNTER when allowed
+    const requirePay =
+      dto.paymentMethod === 'COUNTER' && (orderType === 'DINE_IN' || shop.requireOnlinePayment === false)
+        ? false
+        : dto.paymentMethod === 'ONLINE'
+        ? true
+        : shop.requireOnlinePayment !== false;
 
-    // CASE A: Pay OFF (Counter / Instant Token without Online Razorpay Payment)
+    const defaultPrepMinutes = shop.defaultPrepMinutes || 15;
+    const estimatedReadyAt = new Date(Date.now() + defaultPrepMinutes * 60 * 1000);
+
+    // CASE A: Pay OFF / Dine-In Pay Later (Counter / Instant Token without Online Razorpay Payment)
     if (!requirePay) {
       const result = await prisma.$transaction(async (tx) => {
         // Generate token immediately!
@@ -333,6 +342,8 @@ export class OrderService {
             tableNumber: normalizedTableNumber,
             orderType,
             paymentMethod: 'COUNTER',
+            estimatedPrepMinutes: defaultPrepMinutes,
+            estimatedReadyAt,
             tokenNumber,
             orderStatus: OrderStatus.CONFIRMED,
             paymentStatus: PaymentStatus.PENDING,
@@ -405,6 +416,8 @@ export class OrderService {
         orderType: result.order.orderType,
         tableNumber: result.order.tableNumber,
         paymentMethod: 'COUNTER',
+        estimatedPrepMinutes: defaultPrepMinutes,
+        estimatedReadyAt,
         order: {
           id: result.order.id,
           orderCode: result.order.orderCode,
@@ -412,6 +425,8 @@ export class OrderService {
           orderType: result.order.orderType,
           tableNumber: result.order.tableNumber,
           paymentMethod: 'COUNTER',
+          estimatedPrepMinutes: defaultPrepMinutes,
+          estimatedReadyAt,
           orderStatus: result.order.orderStatus,
           paymentStatus: result.order.paymentStatus,
           total: Number(result.order.totalAmount),
@@ -502,6 +517,8 @@ export class OrderService {
           tableNumber: normalizedTableNumber,
           orderType,
           paymentMethod: 'ONLINE',
+          estimatedPrepMinutes: defaultPrepMinutes,
+          estimatedReadyAt,
           orderStatus: OrderStatus.PENDING,
           paymentStatus: PaymentStatus.PENDING,
           subtotal,
@@ -686,11 +703,22 @@ export class OrderService {
       throw new AppError('Order not found or does not belong to your shop.', 404);
     }
 
+    const prepMinutes = dto.estimatedPrepMinutes ?? existing.estimatedPrepMinutes ?? 15;
+    const shouldRecalculateEta =
+      dto.estimatedPrepMinutes !== undefined ||
+      dto.status === OrderStatus.CONFIRMED ||
+      dto.status === OrderStatus.PREPARING;
+    const nextReadyAt = shouldRecalculateEta
+      ? new Date(Date.now() + prepMinutes * 60 * 1000)
+      : existing.estimatedReadyAt;
+
     const updated = await prisma.$transaction(async (tx) => {
       const order = await tx.order.update({
         where: { id },
         data: {
           orderStatus: dto.status,
+          estimatedPrepMinutes: prepMinutes,
+          estimatedReadyAt: nextReadyAt,
         },
         include: {
           items: true,
@@ -717,6 +745,8 @@ export class OrderService {
       orderCode: updated.orderCode,
       status: updated.orderStatus,
       tokenNumber: updated.tokenNumber,
+      estimatedPrepMinutes: updated.estimatedPrepMinutes,
+      estimatedReadyAt: updated.estimatedReadyAt,
       updatedAt: updated.updatedAt,
     });
 
@@ -850,6 +880,7 @@ export class OrderService {
         },
         items: true,
         payments: true,
+        review: true,
         statusHistory: {
           orderBy: { createdAt: 'asc' },
         },
@@ -861,6 +892,111 @@ export class OrderService {
     }
 
     return order;
+  }
+
+  /**
+   * Customer: Initiate online Razorpay payment for a pending Dine-In / Counter order (Pay at End)
+   */
+  async initiatePayBill(idOrCode: string | number) {
+    const isNumeric = !isNaN(Number(idOrCode));
+    const order = await prisma.order.findFirst({
+      where: isNumeric
+        ? { id: parseInt(String(idOrCode), 10) }
+        : { orderCode: String(idOrCode) },
+      include: { shop: true },
+    });
+
+    if (!order) {
+      throw new AppError('Order not found.', 404);
+    }
+    if (order.paymentStatus === PaymentStatus.PAID) {
+      throw new AppError('This order has already been paid.', 400);
+    }
+
+    const amountInPaise = Math.round(Number(order.totalAmount) * 100);
+    const { client: dynamicRzpClient, keyId: activeKeyId } = await getRazorpayClientForShop(order.shopId);
+
+    let razorpayOrderId = `rzp_mock_bill_${Date.now()}`;
+    try {
+      const rzpOrder = await dynamicRzpClient.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: `${order.orderCode}_BILL`,
+        notes: {
+          shopId: String(order.shopId),
+          orderCode: order.orderCode,
+          payAtEnd: 'true',
+        },
+      });
+      if (rzpOrder?.id) {
+        razorpayOrderId = rzpOrder.id;
+      }
+    } catch (err: any) {
+      console.warn('⚠️ Razorpay pay-bill creation warning:', err.message || err);
+      if (env.NODE_ENV === 'production') {
+        throw new AppError('Payment gateway communication failed. Please try again.', 502);
+      }
+    }
+
+    await prisma.payment.create({
+      data: {
+        orderId: order.id,
+        shopId: order.shopId,
+        customerId: order.customerId,
+        amount: order.totalAmount,
+        currency: 'INR',
+        provider: 'RAZORPAY',
+        razorpayOrderId,
+        status: PaymentStatus.PENDING,
+      },
+    });
+
+    return {
+      orderId: order.id,
+      orderCode: order.orderCode,
+      totalAmount: Number(order.totalAmount),
+      razorpayOrderId,
+      razorpayKeyId: activeKeyId,
+      currency: 'INR',
+    };
+  }
+
+  /**
+   * Customer: Submit a Swiggy-style 1-5 star rating & review for an order
+   */
+  async submitOrderReview(
+    idOrCode: string | number,
+    dto: CreateOrderReviewDto,
+    customerId?: number
+  ) {
+    const isNumeric = !isNaN(Number(idOrCode));
+    const order = await prisma.order.findFirst({
+      where: isNumeric
+        ? { id: parseInt(String(idOrCode), 10) }
+        : { orderCode: String(idOrCode) },
+      include: { review: true },
+    });
+
+    if (!order) {
+      throw new AppError('Order not found.', 404);
+    }
+    if (order.review) {
+      throw new AppError('You have already rated this order.', 409);
+    }
+
+    const review = await prisma.orderReview.create({
+      data: {
+        orderId: order.id,
+        shopId: order.shopId,
+        customerId: customerId ?? order.customerId ?? null,
+        customerName: order.customerName || 'Guest Customer',
+        rating: dto.rating,
+        tags: dto.tags || [],
+        comment: dto.comment?.trim() || null,
+      },
+    });
+
+    return review;
   }
 
   /**

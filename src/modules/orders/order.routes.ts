@@ -3,7 +3,7 @@ import rateLimit from 'express-rate-limit';
 import { orderController } from './order.controller';
 import { validateRequest } from '../../middleware/validate.middleware';
 import { verifyAccessToken } from '../../utils/jwt';
-import { checkoutSchema } from './order.dto';
+import { checkoutSchema, createOrderReviewSchema } from './order.dto';
 
 const checkoutLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -48,6 +48,17 @@ router.post(
 
 // Public / Customer Instagram-style Food Story Data
 router.get('/:id/story-data', optionalAuth, orderController.getOrderStoryData);
+
+// Customer: Pay pending Dine-In / Counter bill online at the end of meal
+router.post('/:id/pay-bill', optionalAuth, orderController.payBill);
+
+// Customer: Submit Swiggy-style rating & review after order completion
+router.post(
+  '/:id/review',
+  optionalAuth,
+  validateRequest({ body: createOrderReviewSchema }),
+  orderController.submitReview
+);
 
 // Public / Customer live order tracking by ID or orderCode
 router.get('/:id', optionalAuth, orderController.getOrderById);

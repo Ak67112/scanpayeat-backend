@@ -3,6 +3,28 @@ import { publicService } from './public.service';
 import { sendSuccess } from '../../utils/response';
 
 export class PublicController {
+  async listShops(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const search = req.query.search as string | undefined;
+      const district = req.query.district as string | undefined;
+      const state = req.query.state as string | undefined;
+      const hasDiningParam = req.query.hasDining as string | undefined;
+      const hasDining =
+        hasDiningParam === 'true' ? true : hasDiningParam === 'false' ? false : undefined;
+
+      const shops = await publicService.listShops({
+        search,
+        district,
+        state,
+        hasDining,
+      });
+      res.setHeader('Cache-Control', 'public, max-age=5, s-maxage=15, stale-while-revalidate=60');
+      sendSuccess(res, { shops }, 'Shops retrieved successfully', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getShop(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { slug } = req.params;

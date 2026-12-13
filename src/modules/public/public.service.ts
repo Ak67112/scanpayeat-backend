@@ -35,6 +35,111 @@ function evaluateQrStatusFromShopkeepers(shopkeepers: any[], isShopActive: boole
 
 export class PublicService {
   /**
+   * List all active shops with ratings & prep time for HotelKada discovery
+   */
+  async listShops(filters?: {
+    search?: string;
+    district?: string;
+    state?: string;
+    hasDining?: boolean;
+  }) {
+    const where: any = { isActive: true };
+
+    if (filters?.district) {
+      where.district = { equals: filters.district.trim(), mode: 'insensitive' };
+    }
+    if (filters?.state) {
+      where.state = { equals: filters.state.trim(), mode: 'insensitive' };
+    }
+    if (filters?.hasDining !== undefined) {
+      where.hasDining = filters.hasDining;
+    }
+    if (filters?.search && filters.search.trim()) {
+      const q = filters.search.trim();
+      where.OR = [
+        { name: { contains: q, mode: 'insensitive' } },
+        { description: { contains: q, mode: 'insensitive' } },
+        { address: { contains: q, mode: 'insensitive' } },
+        { district: { contains: q, mode: 'insensitive' } },
+        {
+          products: {
+            some: {
+              isAvailable: true,
+              name: { contains: q, mode: 'insensitive' },
+            },
+          },
+        },
+      ];
+    }
+
+    const [shops, reviewStats] = await Promise.all([
+      prisma.shop.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }],
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          subdomain: true,
+          address: true,
+          state: true,
+          district: true,
+          phone: true,
+          logoUrl: true,
+          bannerUrl: true,
+          description: true,
+          hasDining: true,
+          tableCount: true,
+          hasTakeaway: true,
+          requireOnlinePayment: true,
+          isOrderingEnabled: true,
+          defaultPrepMinutes: true,
+          shopkeepers: {
+            where: { isActive: true },
+            orderBy: { id: 'asc' },
+            select: {
+              isActive: true,
+              wallet: {
+                select: {
+                  balance: true,
+                  minWalletLimit: true,
+                  isQrEnabled: true,
+                },
+              },
+            },
+            take: 1,
+          },
+        },
+      }),
+      prisma.orderReview.groupBy({
+        by: ['shopId'],
+        _avg: { rating: true },
+        _count: { rating: true },
+      }),
+    ]);
+
+    const ratingMap = new Map<number, { averageRating: number; reviewCount: number }>();
+    for (const stat of reviewStats) {
+      ratingMap.set(stat.shopId, {
+        averageRating: stat._avg.rating ? Number(stat._avg.rating.toFixed(1)) : 0,
+        reviewCount: stat._count.rating || 0,
+      });
+    }
+
+    return shops.map(({ shopkeepers, ...shop }) => {
+      const { isQrActive, qrClosedReason } = evaluateQrStatusFromShopkeepers(shopkeepers, true);
+      const ratingInfo = ratingMap.get(shop.id) || { averageRating: 0, reviewCount: 0 };
+      return {
+        ...shop,
+        isQrActive,
+        qrClosedReason,
+        averageRating: ratingInfo.averageRating,
+        reviewCount: ratingInfo.reviewCount,
+      };
+    });
+  }
+
+  /**
    * Get public shop information by slug or subdomain
    */
   async getShopBySlug(slug: string) {
@@ -51,6 +156,8 @@ export class PublicService {
         slug: true,
         subdomain: true,
         address: true,
+        state: true,
+        district: true,
         phone: true,
         qrUrl: true,
         logoUrl: true,
@@ -62,6 +169,7 @@ export class PublicService {
         hasTakeaway: true,
         requireOnlinePayment: true,
         isOrderingEnabled: true,
+        defaultPrepMinutes: true,
         gstEnabled: true,
         cgstRate: true,
         sgstRate: true,
@@ -99,11 +207,19 @@ export class PublicService {
       avatarUrl: k.avatarUrl,
     }));
 
+    const ratingAgg = await prisma.orderReview.aggregate({
+      where: { shopId: shop.id },
+      _avg: { rating: true },
+      _count: { rating: true },
+    });
+
     return {
       ...shop,
       shopkeepers: sanitizedKeepers,
       isQrActive,
       qrClosedReason,
+      averageRating: ratingAgg._avg.rating ? Number(ratingAgg._avg.rating.toFixed(1)) : 0,
+      reviewCount: ratingAgg._count.rating || 0,
     };
   }
 
@@ -124,6 +240,8 @@ export class PublicService {
         slug: true,
         subdomain: true,
         address: true,
+        state: true,
+        district: true,
         phone: true,
         qrUrl: true,
         logoUrl: true,
@@ -135,6 +253,7 @@ export class PublicService {
         hasTakeaway: true,
         requireOnlinePayment: true,
         isOrderingEnabled: true,
+        defaultPrepMinutes: true,
         gstEnabled: true,
         cgstRate: true,
         sgstRate: true,
@@ -166,6 +285,9 @@ export class PublicService {
           where: { isAvailable: true },
           orderBy: { name: 'asc' },
         },
+        _count: {
+          select: { reviews: true },
+        },
       },
     });
 
@@ -173,8 +295,14 @@ export class PublicService {
       throw new AppError('Shop not found or currently inactive.', 404);
     }
 
+    const ratingAgg = await prisma.orderReview.aggregate({
+      where: { shopId: shop.id },
+      _avg: { rating: true },
+      _count: { rating: true },
+    });
+
     const { isQrActive, qrClosedReason } = evaluateQrStatusFromShopkeepers(shop.shopkeepers, true);
-    const { categories, products, shopkeepers, ...shopFields } = shop;
+    const { categories, products, shopkeepers, _count, ...shopFields } = shop;
 
     return {
       shop: {
@@ -186,6 +314,8 @@ export class PublicService {
         })),
         isQrActive,
         qrClosedReason,
+        averageRating: ratingAgg._avg.rating ? Number(ratingAgg._avg.rating.toFixed(1)) : 0,
+        reviewCount: ratingAgg._count.rating || 0,
       },
       categories,
       products: products.map((p) => ({

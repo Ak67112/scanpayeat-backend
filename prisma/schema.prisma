@@ -76,6 +76,7 @@ model Shop {
   hasTakeaway            Boolean       @default(true)
   requireOnlinePayment   Boolean       @default(true)
   isOrderingEnabled      Boolean       @default(true)
+  defaultPrepMinutes     Int           @default(15)
 
   shopkeepers   Shopkeeper[]
   categories    Category[]
@@ -85,6 +86,7 @@ model Shop {
   tokenCounters TokenCounter[]
   qrScans       QrScan[]
   tableBookings TableBooking[]
+  reviews       OrderReview[]
 
   @@map("shops")
 }
@@ -200,15 +202,18 @@ model Order {
   tax           Decimal              @default(0.00) @db.Decimal(10, 2)
   totalAmount   Decimal              @db.Decimal(10, 2)
   notes         String?
-  tableNumber   String?
-  orderType     String               @default("DINE_IN") // "DINE_IN" | "TAKEAWAY"
-  paymentMethod String               @default("ONLINE") // "ONLINE" | "COUNTER"
-  createdAt     DateTime             @default(now())
-  updatedAt     DateTime             @updatedAt
+  tableNumber          String?
+  orderType            String               @default("DINE_IN") // "DINE_IN" | "TAKEAWAY"
+  paymentMethod        String               @default("ONLINE") // "ONLINE" | "COUNTER"
+  estimatedPrepMinutes Int                  @default(15)
+  estimatedReadyAt     DateTime?
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
 
   items         OrderItem[]
   payments      Payment[]
   statusHistory OrderStatusHistory[]
+  review        OrderReview?
 
   @@index([shopId])
   @@index([customerId])
@@ -451,6 +456,24 @@ model TableBooking {
   @@index([shopId, bookingDate])
   @@index([shopId, tableNumber, bookingDate])
   @@map("table_bookings")
+}
+
+model OrderReview {
+  id           Int      @id @default(autoincrement())
+  orderId      Int      @unique
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  shopId       Int
+  shop         Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  customerId   Int?
+  customerName String?
+  rating       Int      // 1 to 5
+  tags         String[] @default([])
+  comment      String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([shopId])
+  @@map("order_reviews")
 }
 
 

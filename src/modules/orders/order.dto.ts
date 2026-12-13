@@ -12,6 +12,7 @@ export const checkoutSchema = z
     shopSlug: z.string().optional(),
     tableNumber: z.string().optional(),
     orderType: z.enum(['DINE_IN', 'TAKEAWAY']).optional().default('DINE_IN'),
+    paymentMethod: z.enum(['ONLINE', 'COUNTER']).optional(),
     items: z.array(checkoutItemSchema).min(1, 'Order must contain at least 1 item'),
     customerName: z.string().optional(),
     customerPhone: z.string().optional(),
@@ -25,7 +26,15 @@ export const checkoutSchema = z
 export const updateOrderStatusSchema = z.object({
   status: z.nativeEnum(OrderStatus),
   notes: z.string().optional(),
+  estimatedPrepMinutes: z.number().int().min(1).max(180).optional(),
+});
+
+export const createOrderReviewSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  tags: z.array(z.string().max(40)).max(6).optional().default([]),
+  comment: z.string().max(500).optional(),
 });
 
 export type CheckoutDto = z.infer<typeof checkoutSchema>;
 export type UpdateOrderStatusDto = z.infer<typeof updateOrderStatusSchema>;
+export type CreateOrderReviewDto = z.infer<typeof createOrderReviewSchema>;
