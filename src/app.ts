@@ -22,10 +22,12 @@ const app: Application = express();
 // Trust Vercel / reverse-proxy X-Forwarded-For headers for rate limiting & IP detection
 app.set('trust proxy', 1);
 
-// Security Headers (disable CSP for Swagger UI)
+// Security Headers (disable CSP for Swagger UI & allow cross-origin fetches + OAuth popups)
 app.use(
   helmet({
     contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
   })
 );
 

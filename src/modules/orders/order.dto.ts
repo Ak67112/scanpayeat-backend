@@ -11,6 +11,7 @@ export const checkoutSchema = z
     shopId: z.number().int().positive().optional(),
     shopSlug: z.string().optional(),
     tableNumber: z.string().optional(),
+    orderType: z.enum(['DINE_IN', 'TAKEAWAY']).optional().default('DINE_IN'),
     items: z.array(checkoutItemSchema).min(1, 'Order must contain at least 1 item'),
     customerName: z.string().optional(),
     customerPhone: z.string().optional(),

@@ -70,9 +70,11 @@ model Shop {
   sgstRate               Decimal       @default(2.50) @db.Decimal(5, 2)
   gstNumber              String?
 
-  // Dining & Table Service Configuration
+  // Dining, Takeaway & Payment Mode Configuration
   hasDining              Boolean       @default(false)
   tableCount             Int           @default(0)
+  hasTakeaway            Boolean       @default(true)
+  requireOnlinePayment   Boolean       @default(true)
   isOrderingEnabled      Boolean       @default(true)
 
   shopkeepers   Shopkeeper[]
@@ -82,6 +84,7 @@ model Shop {
   payments      Payment[]
   tokenCounters TokenCounter[]
   qrScans       QrScan[]
+  tableBookings TableBooking[]
 
   @@map("shops")
 }
@@ -198,6 +201,8 @@ model Order {
   totalAmount   Decimal              @db.Decimal(10, 2)
   notes         String?
   tableNumber   String?
+  orderType     String               @default("DINE_IN") // "DINE_IN" | "TAKEAWAY"
+  paymentMethod String               @default("ONLINE") // "ONLINE" | "COUNTER"
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
 
@@ -425,6 +430,27 @@ model QrScan {
   @@index([shopId, tableNumber])
   @@index([createdAt])
   @@map("qr_scans")
+}
+
+model TableBooking {
+  id            Int      @id @default(autoincrement())
+  shopId        Int
+  shop          Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  tableNumber   Int
+  customerId    Int?
+  customerName  String
+  customerPhone String
+  guests        Int      @default(2)
+  bookingDate   String   // YYYY-MM-DD
+  timeSlot      String   // e.g. "07:30 PM"
+  status        String   @default("CONFIRMED") // CONFIRMED | SEATED | COMPLETED | CANCELLED
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([shopId, bookingDate])
+  @@index([shopId, tableNumber, bookingDate])
+  @@map("table_bookings")
 }
 
 

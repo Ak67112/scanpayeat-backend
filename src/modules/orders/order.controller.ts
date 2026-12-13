@@ -63,6 +63,21 @@ export class OrderController {
     }
   }
 
+  // Shopkeeper: Mark Pay-at-Counter order as PAID
+  async markOrderPaid(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const order = await orderService.markOrderPaid(
+        req.shopId!,
+        id,
+        { id: req.user!.id, role: req.user!.role }
+      );
+      sendSuccess(res, { order }, 'Order payment marked as PAID', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   // Customer: Order History
   async getMyOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {

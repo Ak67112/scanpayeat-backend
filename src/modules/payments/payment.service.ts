@@ -104,6 +104,10 @@ export class PaymentService {
       orderId: result.order.id,
       orderCode: result.order.orderCode,
       tokenNumber: result.tokenNumber,
+      tableNumber: result.order.tableNumber,
+      orderType: result.order.orderType,
+      paymentMethod: result.order.paymentMethod,
+      paymentStatus: result.order.paymentStatus,
       subtotal: Number(result.order.subtotal),
       discountAmount: Number(result.order.discountAmount || 0),
       couponCode: result.order.couponCode,
@@ -118,6 +122,8 @@ export class PaymentService {
       orderId: result.order.id,
       orderCode: result.order.orderCode,
       tokenNumber: result.tokenNumber,
+      tableNumber: result.order.tableNumber,
+      orderType: result.order.orderType,
       status: result.order.orderStatus,
     };
   }

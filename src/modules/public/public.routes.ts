@@ -14,6 +14,8 @@ router.get('/shops/:slug', publicController.getShop);
 router.get('/shops/:slug/menu', publicController.getMenu);
 router.post('/shops/:slug/scan', publicController.recordScan);
 router.get('/shops/:slug/coupons', orderController.getPublicShopCoupons);
+router.get('/shops/:slug/table-bookings', publicController.getTableAvailability);
+router.post('/shops/:slug/table-bookings', publicController.createTableBooking);
 router.get('/discount-check', orderController.checkDiscounts);
 
 // General public upload endpoint

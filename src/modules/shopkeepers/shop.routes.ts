@@ -111,6 +111,7 @@ router.patch(
   validateRequest({ body: updateOrderStatusSchema }),
   orderController.updateOrderStatus
 );
+router.patch('/orders/:id/mark-paid', orderController.markOrderPaid);
 
 // --- Discount, Coupons & Milestone Rewards Management ---
 router.get('/reward-rules', orderController.getRewardRule);
@@ -207,6 +208,91 @@ router.get('/qr-analytics', async (req: Request, res: Response, next: NextFuncti
   }
 });
 
+// --- Pay ON/OFF Mode Toggle (Online Payment Required before Token vs Instant Token) ---
+router.patch('/payment-mode', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { requireOnlinePayment } = req.body;
+    if (typeof requireOnlinePayment !== 'boolean') {
+      throw new AppError('requireOnlinePayment must be a boolean', 400);
+    }
+    const updatedShop = await prisma.shop.update({
+      where: { id: req.shopId! },
+      data: { requireOnlinePayment },
+    });
+    sendSuccess(
+      res,
+      { requireOnlinePayment: updatedShop.requireOnlinePayment },
+      `Pay before token is now ${requireOnlinePayment ? 'ON (Online Payment Required)' : 'OFF (Instant Token Issued)'}`,
+      200
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+// --- Food Takeaway ON/OFF Toggle ---
+router.patch('/takeaway-status', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { hasTakeaway } = req.body;
+    if (typeof hasTakeaway !== 'boolean') {
+      throw new AppError('hasTakeaway must be a boolean', 400);
+    }
+    const updatedShop = await prisma.shop.update({
+      where: { id: req.shopId! },
+      data: { hasTakeaway },
+    });
+    sendSuccess(
+      res,
+      { hasTakeaway: updatedShop.hasTakeaway },
+      `Food Takeaway is now ${hasTakeaway ? 'ENABLED' : 'DISABLED'}`,
+      200
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+// --- Shopkeeper Dining Table Pre-Bookings Management ---
+router.get('/table-bookings', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const date = req.query.date as string | undefined;
+    const bookings = await prisma.tableBooking.findMany({
+      where: {
+        shopId: req.shopId!,
+        ...(date ? { bookingDate: date } : {}),
+      },
+      orderBy: [{ bookingDate: 'desc' }, { createdAt: 'desc' }],
+      take: 100,
+    });
+    sendSuccess(res, { bookings }, 'Table bookings retrieved successfully', 200);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/table-bookings/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const { status } = req.body;
+    if (!['CONFIRMED', 'SEATED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+      throw new AppError('Invalid booking status', 400);
+    }
+    const existing = await prisma.tableBooking.findFirst({
+      where: { id, shopId: req.shopId! },
+    });
+    if (!existing) {
+      throw new AppError('Table booking not found', 404);
+    }
+    const updated = await prisma.tableBooking.update({
+      where: { id },
+      data: { status },
+    });
+    sendSuccess(res, { booking: updated }, 'Table booking status updated', 200);
+  } catch (error) {
+    next(error);
+  }
+});
+
 // --- Shop & Shopkeeper Profile Management (Logo, Ambience Images, Bio) ---
 router.get('/profile', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -225,7 +311,7 @@ router.get('/profile', async (req: Request, res: Response, next: NextFunction): 
 
 router.put('/profile', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { name, address, state, district, phone, logoUrl, bannerUrl, description, ambienceImages, hasDining, tableCount, isOrderingEnabled, keeperName, keeperMobile, keeperAvatarUrl } = req.body;
+    const { name, address, state, district, phone, logoUrl, bannerUrl, description, ambienceImages, hasDining, tableCount, hasTakeaway, requireOnlinePayment, isOrderingEnabled, keeperName, keeperMobile, keeperAvatarUrl } = req.body;
 
     const updatedShop = await prisma.shop.update({
       where: { id: req.shopId! },
@@ -240,6 +326,8 @@ router.put('/profile', async (req: Request, res: Response, next: NextFunction): 
         ...(description !== undefined && { description }),
         ...(hasDining !== undefined && { hasDining: Boolean(hasDining) }),
         ...(tableCount !== undefined && { tableCount: Math.max(0, parseInt(tableCount, 10) || 0) }),
+        ...(hasTakeaway !== undefined && { hasTakeaway: Boolean(hasTakeaway) }),
+        ...(requireOnlinePayment !== undefined && { requireOnlinePayment: Boolean(requireOnlinePayment) }),
         ...(isOrderingEnabled !== undefined && { isOrderingEnabled: Boolean(isOrderingEnabled) }),
         ...(Array.isArray(ambienceImages) && { ambienceImages }),
       },

@@ -7,6 +7,7 @@ export class PublicController {
     try {
       const { slug } = req.params;
       const shop = await publicService.getShopBySlug(slug);
+      res.setHeader('Cache-Control', 'public, max-age=5, s-maxage=15, stale-while-revalidate=60');
       sendSuccess(res, { shop }, 'Shop retrieved successfully', 200);
     } catch (error) {
       next(error);
@@ -17,7 +18,33 @@ export class PublicController {
     try {
       const { slug } = req.params;
       const menu = await publicService.getShopMenu(slug);
+      res.setHeader('Cache-Control', 'public, max-age=5, s-maxage=15, stale-while-revalidate=60');
       sendSuccess(res, menu, 'Shop menu retrieved successfully', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async getTableAvailability(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { slug } = req.params;
+      const date = req.query.date as string | undefined;
+      const timeSlot = req.query.timeSlot as string | undefined;
+      const result = await publicService.getTableAvailability(slug, date, timeSlot);
+      sendSuccess(res, result, 'Table availability retrieved successfully', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async createTableBooking(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { slug } = req.params;
+      const result = await publicService.createTableBooking(slug, {
+        ...req.body,
+        customerId: req.user?.id,
+      });
+      sendSuccess(res, result, 'Table pre-booked successfully!', 201);
     } catch (error) {
       next(error);
     }

@@ -8,9 +8,10 @@ import {
 import { env } from '../../config/env';
 import { AppError } from '../../middleware/error.middleware';
 import { CheckoutDto, UpdateOrderStatusDto } from './order.dto';
-import { emitOrderStatusUpdate } from '../../socket/socket.server';
+import { emitNewOrder, emitOrderStatusUpdate } from '../../socket/socket.server';
 import { OrderStatus, PaymentStatus, Prisma, UserRole } from '@prisma/client';
 import { walletService } from '../wallets/wallet.service';
+import { generateDailyToken } from '../../utils/tokenGenerator';
 
 /**
  * Helper to check whether a coupon is applicable for a specific shop
@@ -117,6 +118,16 @@ export class OrderService {
         400
       );
     }
+
+    const orderType = dto.orderType === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN';
+    if (orderType === 'TAKEAWAY' && !shop.hasTakeaway) {
+      throw new AppError('Takeaway ordering is currently disabled by this restaurant.', 400);
+    }
+
+    const normalizedTableNumber =
+      orderType === 'DINE_IN' && shop.hasDining && dto.tableNumber && String(dto.tableNumber).trim()
+        ? String(dto.tableNumber).trim()
+        : null;
 
     // 1.5 Strict Wallet & QR Payment check (fails if QR disabled or balance < minWalletLimit)
     await walletService.checkQrPaymentAllowed(shop.id);
@@ -303,7 +314,151 @@ export class OrderService {
     // 4. Generate unique orderCode
     const orderCode = `ORD${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
 
-    // 5. Create Razorpay order using Shop's custom credentials if configured, otherwise fallback to global
+    // 5. Branch on Shop's Pay ON / OFF Setting (requireOnlinePayment)
+    const requirePay = shop.requireOnlinePayment !== false;
+
+    // CASE A: Pay OFF (Counter / Instant Token without Online Razorpay Payment)
+    if (!requirePay) {
+      const result = await prisma.$transaction(async (tx) => {
+        // Generate token immediately!
+        const tokenNumber = await generateDailyToken(tx, shop.id, shop.name);
+
+        const createdOrder = await tx.order.create({
+          data: {
+            orderCode,
+            shopId: shop.id,
+            customerId: customer?.id ?? null,
+            customerName: dto.customerName ?? customer?.name ?? 'Guest Customer',
+            customerPhone: dto.customerPhone ?? null,
+            tableNumber: normalizedTableNumber,
+            orderType,
+            paymentMethod: 'COUNTER',
+            tokenNumber,
+            orderStatus: OrderStatus.CONFIRMED,
+            paymentStatus: PaymentStatus.PENDING,
+            subtotal,
+            discountAmount,
+            couponCode: appliedCouponCode,
+            discountReason,
+            taxableAmount,
+            cgstRate,
+            sgstRate,
+            cgstAmount,
+            sgstAmount,
+            tax,
+            totalAmount,
+            notes: dto.notes ?? null,
+            items: {
+              create: snapshotItems,
+            },
+          },
+          include: {
+            items: true,
+          },
+        });
+
+        await tx.payment.create({
+          data: {
+            orderId: createdOrder.id,
+            shopId: shop.id,
+            customerId: customer?.id ?? null,
+            amount: totalAmount,
+            currency: 'INR',
+            provider: 'COUNTER',
+            status: PaymentStatus.PENDING,
+          },
+        });
+
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: createdOrder.id,
+            status: OrderStatus.CONFIRMED,
+            notes: `Instant token issued (${orderType === 'TAKEAWAY' ? 'Takeaway' : normalizedTableNumber ? `Table #${normalizedTableNumber}` : 'Counter'}) — Pay at counter`,
+          },
+        });
+
+        return { order: createdOrder, tokenNumber };
+      }, { timeout: 15000, maxWait: 10000 });
+
+      emitNewOrder(shop.id, {
+        orderId: result.order.id,
+        orderCode: result.order.orderCode,
+        tokenNumber: result.tokenNumber,
+        tableNumber: result.order.tableNumber,
+        orderType: result.order.orderType,
+        paymentMethod: 'COUNTER',
+        paymentStatus: 'PENDING',
+        subtotal: Number(result.order.subtotal),
+        discountAmount: Number(result.order.discountAmount || 0),
+        couponCode: result.order.couponCode,
+        discountReason: result.order.discountReason,
+        totalAmount: Number(result.order.totalAmount),
+        items: result.order.items,
+        createdAt: result.order.createdAt,
+      });
+
+      return {
+        payRequired: false,
+        orderId: result.order.id,
+        orderCode: result.order.orderCode,
+        tokenNumber: result.tokenNumber,
+        orderType: result.order.orderType,
+        tableNumber: result.order.tableNumber,
+        paymentMethod: 'COUNTER',
+        order: {
+          id: result.order.id,
+          orderCode: result.order.orderCode,
+          tokenNumber: result.tokenNumber,
+          orderType: result.order.orderType,
+          tableNumber: result.order.tableNumber,
+          paymentMethod: 'COUNTER',
+          orderStatus: result.order.orderStatus,
+          paymentStatus: result.order.paymentStatus,
+          total: Number(result.order.totalAmount),
+          subtotal: Number(result.order.subtotal),
+          discountAmount: Number(result.order.discountAmount),
+          couponCode: result.order.couponCode,
+          discountReason: result.order.discountReason,
+          taxableAmount: taxableAmountVal,
+          cgstRate: cgstRateVal,
+          sgstRate: sgstRateVal,
+          cgstAmount: cgstAmountVal,
+          sgstAmount: sgstAmountVal,
+          tax: totalTaxVal,
+          gstEnabled: shop.gstEnabled,
+          items: result.order.items,
+          shop: {
+            id: shop.id,
+            name: shop.name,
+            slug: shop.slug,
+            address: shop.address,
+            logoUrl: shop.logoUrl,
+          },
+        },
+        totalAmount: Number(result.order.totalAmount),
+        subtotal: Number(result.order.subtotal),
+        discountAmount: Number(result.order.discountAmount),
+        taxableAmount: taxableAmountVal,
+        cgstRate: cgstRateVal,
+        sgstRate: sgstRateVal,
+        cgstAmount: cgstAmountVal,
+        sgstAmount: sgstAmountVal,
+        tax: totalTaxVal,
+        gstEnabled: shop.gstEnabled,
+        couponCode: result.order.couponCode,
+        discountReason: result.order.discountReason,
+        items: result.order.items,
+        shop: {
+          id: shop.id,
+          name: shop.name,
+          slug: shop.slug,
+          address: shop.address,
+          logoUrl: shop.logoUrl,
+        },
+      };
+    }
+
+    // CASE B: Pay ON (Online Razorpay Checkout — Token created strictly AFTER payment!)
     let razorpayOrderId = `rzp_mock_${Date.now()}`;
     const amountInPaise = Math.round(finalAmountVal * 100);
 
@@ -319,6 +474,7 @@ export class OrderService {
           shopId: String(shop.id),
           shopName: shop.name,
           orderCode,
+          orderType,
           discountAmount: String(discountAmount),
           couponCode: appliedCouponCode || 'none',
           isShopCustomGateway: String(isShopCustom),
@@ -334,7 +490,7 @@ export class OrderService {
       }
     }
 
-    // 6. Atomically persist Order, OrderItems, and initial Payment record
+    // 6. Atomically persist Order, OrderItems, and initial Payment record (tokenNumber stays null until paid)
     const { order, payment } = await prisma.$transaction(async (tx) => {
       const createdOrder = await tx.order.create({
         data: {
@@ -343,7 +499,9 @@ export class OrderService {
           customerId: customer?.id ?? null,
           customerName: dto.customerName ?? customer?.name ?? 'Guest Customer',
           customerPhone: dto.customerPhone ?? null,
-          tableNumber: dto.tableNumber ? String(dto.tableNumber).trim() : null,
+          tableNumber: normalizedTableNumber,
+          orderType,
+          paymentMethod: 'ONLINE',
           orderStatus: OrderStatus.PENDING,
           paymentStatus: PaymentStatus.PENDING,
           subtotal,
@@ -384,11 +542,18 @@ export class OrderService {
     }, { timeout: 15000, maxWait: 10000 });
 
     return {
+      payRequired: true,
       orderId: order.id,
       orderCode: order.orderCode,
+      orderType: order.orderType,
+      tableNumber: order.tableNumber,
+      paymentMethod: 'ONLINE',
       order: {
         id: order.id,
         orderCode: order.orderCode,
+        orderType: order.orderType,
+        tableNumber: order.tableNumber,
+        paymentMethod: 'ONLINE',
         total: Number(order.totalAmount),
         subtotal: Number(order.subtotal),
         discountAmount: Number(order.discountAmount),
@@ -553,6 +718,55 @@ export class OrderService {
       status: updated.orderStatus,
       tokenNumber: updated.tokenNumber,
       updatedAt: updated.updatedAt,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Shopkeeper: Mark a Pay-at-Counter / Pay-Later order as PAID
+   */
+  async markOrderPaid(
+    shopId: number,
+    id: number,
+    changedBy: { id: number; role: UserRole }
+  ) {
+    const existing = await prisma.order.findFirst({
+      where: { id, shopId },
+    });
+
+    if (!existing) {
+      throw new AppError('Order not found or does not belong to your shop.', 404);
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.update({
+        where: { id },
+        data: {
+          paymentStatus: PaymentStatus.PAID,
+        },
+        include: {
+          items: true,
+          statusHistory: true,
+        },
+      });
+
+      await tx.payment.updateMany({
+        where: { orderId: id },
+        data: { status: PaymentStatus.PAID },
+      });
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: id,
+          status: order.orderStatus,
+          notes: 'Counter / Pay-later payment marked PAID by shopkeeper',
+          changedById: changedBy.id,
+          changedByRole: changedBy.role,
+        },
+      });
+
+      return order;
     });
 
     return updated;

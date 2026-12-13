@@ -425,6 +425,7 @@ export class AuthService {
         const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          signal: AbortSignal.timeout(10000),
           body: new URLSearchParams({
             code: dto.code,
             client_id: env.GOOGLE_CLIENT_ID,
@@ -443,6 +444,7 @@ export class AuthService {
         // Fetch user profile using access_token
         const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          signal: AbortSignal.timeout(10000),
         });
         const userData = await userRes.json();
         if (!userRes.ok || !userData.email) {

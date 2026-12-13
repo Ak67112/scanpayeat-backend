@@ -1,6 +1,37 @@
 import { prisma } from '../../config/database';
 import { AppError } from '../../middleware/error.middleware';
 import { walletService } from '../wallets/wallet.service';
+import { getBusinessDate } from '../../utils/tokenGenerator';
+
+function evaluateQrStatusFromShopkeepers(shopkeepers: any[], isShopActive: boolean) {
+  if (!isShopActive) {
+    return {
+      isQrActive: false,
+      qrClosedReason: 'This restaurant outlet is currently inactive.',
+    };
+  }
+  const activeKeeper = shopkeepers?.find((k) => k.isActive) || shopkeepers?.[0];
+  const wallet = activeKeeper?.wallet;
+  if (!wallet) {
+    // Wallet not yet created — allow ordering by default
+    return { isQrActive: true, qrClosedReason: null };
+  }
+  if (!wallet.isQrEnabled) {
+    return {
+      isQrActive: false,
+      qrClosedReason: 'Online QR ordering is currently paused by administration.',
+    };
+  }
+  const currentBalance = Number(wallet.balance);
+  const minLimit = Number(wallet.minWalletLimit);
+  if (currentBalance < minLimit) {
+    return {
+      isQrActive: false,
+      qrClosedReason: `Online QR ordering is temporarily paused due to minimum wallet balance limit. (Current: ₹${currentBalance.toFixed(2)}, Required: ₹${minLimit.toFixed(2)}).`,
+    };
+  }
+  return { isQrActive: true, qrClosedReason: null };
+}
 
 export class PublicService {
   /**
@@ -28,6 +59,8 @@ export class PublicService {
         ambienceImages: true,
         hasDining: true,
         tableCount: true,
+        hasTakeaway: true,
+        requireOnlinePayment: true,
         isOrderingEnabled: true,
         gstEnabled: true,
         cgstRate: true,
@@ -35,10 +68,20 @@ export class PublicService {
         gstNumber: true,
         createdAt: true,
         shopkeepers: {
+          where: { isActive: true },
+          orderBy: { id: 'asc' },
           select: {
             id: true,
             name: true,
             avatarUrl: true,
+            isActive: true,
+            wallet: {
+              select: {
+                balance: true,
+                minWalletLimit: true,
+                isQrEnabled: true,
+              },
+            },
           },
           take: 1,
         },
@@ -49,39 +92,101 @@ export class PublicService {
       throw new AppError('Shop not found or currently inactive.', 404);
     }
 
-    const qrStatus = await walletService.getShopQrStatus(shop.id);
+    const { isQrActive, qrClosedReason } = evaluateQrStatusFromShopkeepers(shop.shopkeepers, true);
+    const sanitizedKeepers = shop.shopkeepers.map((k) => ({
+      id: k.id,
+      name: k.name,
+      avatarUrl: k.avatarUrl,
+    }));
 
     return {
       ...shop,
-      isQrActive: qrStatus.isQrActive,
-      qrClosedReason: qrStatus.reason,
+      shopkeepers: sanitizedKeepers,
+      isQrActive,
+      qrClosedReason,
     };
   }
 
   /**
-   * Get full public menu (categories and available products) for a shop
+   * Get full public menu (categories and available products) for a shop in a single parallel batch
    */
   async getShopMenu(slug: string) {
-    const shop = await this.getShopBySlug(slug);
+    const normalizedSlug = slug.toLowerCase().trim();
 
-    const categories = await prisma.category.findMany({
+    const shop = await prisma.shop.findFirst({
       where: {
-        shopId: shop.id,
+        OR: [{ slug: normalizedSlug }, { subdomain: normalizedSlug }],
         isActive: true,
       },
-      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        subdomain: true,
+        address: true,
+        phone: true,
+        qrUrl: true,
+        logoUrl: true,
+        bannerUrl: true,
+        description: true,
+        ambienceImages: true,
+        hasDining: true,
+        tableCount: true,
+        hasTakeaway: true,
+        requireOnlinePayment: true,
+        isOrderingEnabled: true,
+        gstEnabled: true,
+        cgstRate: true,
+        sgstRate: true,
+        gstNumber: true,
+        createdAt: true,
+        shopkeepers: {
+          where: { isActive: true },
+          orderBy: { id: 'asc' },
+          select: {
+            id: true,
+            name: true,
+            avatarUrl: true,
+            isActive: true,
+            wallet: {
+              select: {
+                balance: true,
+                minWalletLimit: true,
+                isQrEnabled: true,
+              },
+            },
+          },
+          take: 1,
+        },
+        categories: {
+          where: { isActive: true },
+          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        },
+        products: {
+          where: { isAvailable: true },
+          orderBy: { name: 'asc' },
+        },
+      },
     });
 
-    const products = await prisma.product.findMany({
-      where: {
-        shopId: shop.id,
-        isAvailable: true,
-      },
-      orderBy: { name: 'asc' },
-    });
+    if (!shop) {
+      throw new AppError('Shop not found or currently inactive.', 404);
+    }
+
+    const { isQrActive, qrClosedReason } = evaluateQrStatusFromShopkeepers(shop.shopkeepers, true);
+    const { categories, products, shopkeepers, ...shopFields } = shop;
 
     return {
-      shop,
+      shop: {
+        ...shopFields,
+        shopkeepers: shopkeepers.map((k) => ({
+          id: k.id,
+          name: k.name,
+          avatarUrl: k.avatarUrl,
+        })),
+        isQrActive,
+        qrClosedReason,
+      },
       categories,
       products: products.map((p) => ({
         ...p,
@@ -101,7 +206,18 @@ export class PublicService {
     ipAddress?: string;
     userAgent?: string;
   }) {
-    const shop = await this.getShopBySlug(data.slug);
+    const normalizedSlug = data.slug.toLowerCase().trim();
+    const shop = await prisma.shop.findFirst({
+      where: {
+        OR: [{ slug: normalizedSlug }, { subdomain: normalizedSlug }],
+        isActive: true,
+      },
+      select: { id: true },
+    });
+
+    if (!shop) {
+      throw new AppError('Shop not found or currently inactive.', 404);
+    }
 
     // Normalize table number: extract digit or keep as string
     let normalizedTable: string | null = null;
@@ -121,6 +237,7 @@ export class PublicService {
             gte: new Date(Date.now() - 45 * 1000),
           },
         },
+        select: { id: true },
       });
 
       if (recent) {
@@ -154,6 +271,197 @@ export class PublicService {
       shopId: shop.id,
       tableNumber: normalizedTable,
       totalScans,
+    };
+  }
+
+  /**
+   * Public: Get BookMyShow-style dining table availability for a shop (only when hasDining = true)
+   */
+  async getTableAvailability(slug: string, bookingDate?: string, timeSlot?: string) {
+    const normalizedSlug = slug.toLowerCase().trim();
+    const shop = await prisma.shop.findFirst({
+      where: {
+        OR: [{ slug: normalizedSlug }, { subdomain: normalizedSlug }],
+        isActive: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        hasDining: true,
+        tableCount: true,
+      },
+    });
+
+    if (!shop) {
+      throw new AppError('Shop not found or currently inactive.', 404);
+    }
+    if (!shop.hasDining || shop.tableCount <= 0) {
+      throw new AppError('Table pre-booking is available only for restaurants with dining enabled.', 400);
+    }
+
+    const targetDate = bookingDate || getBusinessDate();
+    const todayDate = getBusinessDate();
+
+    const [bookings, activeDineInOrders] = await Promise.all([
+      prisma.tableBooking.findMany({
+        where: {
+          shopId: shop.id,
+          bookingDate: targetDate,
+          ...(timeSlot ? { timeSlot } : {}),
+          status: { in: ['CONFIRMED', 'SEATED'] },
+        },
+        select: {
+          id: true,
+          tableNumber: true,
+          timeSlot: true,
+          status: true,
+          guests: true,
+        },
+      }),
+      // Also consider tables currently occupied by live active dine-in orders for today
+      targetDate === todayDate
+        ? prisma.order.findMany({
+            where: {
+              shopId: shop.id,
+              tableNumber: { not: null },
+              orderStatus: { in: ['CONFIRMED', 'PREPARING', 'READY'] },
+              createdAt: { gte: new Date(Date.now() - 4 * 60 * 60 * 1000) },
+            },
+            select: { tableNumber: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const bookedTableMap = new Map<number, { status: string; timeSlot: string }>();
+    for (const b of bookings) {
+      bookedTableMap.set(b.tableNumber, { status: b.status, timeSlot: b.timeSlot });
+    }
+
+    const occupiedSet = new Set<number>();
+    for (const ord of activeDineInOrders) {
+      const num = parseInt(String(ord.tableNumber || '').replace(/\D+/g, ''), 10);
+      if (!isNaN(num) && num > 0) occupiedSet.add(num);
+    }
+
+    const tables = Array.from({ length: shop.tableCount }, (_, idx) => {
+      const tableNum = idx + 1;
+      const booking = bookedTableMap.get(tableNum);
+      const isOccupiedNow = occupiedSet.has(tableNum);
+      const status = booking ? 'BOOKED' : isOccupiedNow ? 'OCCUPIED' : 'AVAILABLE';
+      return {
+        tableNumber: tableNum,
+        label: `T${tableNum}`,
+        seats: tableNum % 3 === 0 ? 6 : tableNum % 2 === 0 ? 4 : 2,
+        status,
+        bookingStatus: booking?.status || null,
+      };
+    });
+
+    return {
+      shop: {
+        id: shop.id,
+        name: shop.name,
+        slug: shop.slug,
+        hasDining: shop.hasDining,
+        tableCount: shop.tableCount,
+      },
+      bookingDate: targetDate,
+      timeSlot: timeSlot || null,
+      tables,
+    };
+  }
+
+  /**
+   * Public/Customer: Pre-book a dining table (only when hasDining = true)
+   */
+  async createTableBooking(
+    slug: string,
+    data: {
+      tableNumber: number;
+      customerName: string;
+      customerPhone: string;
+      guests?: number;
+      bookingDate: string;
+      timeSlot: string;
+      notes?: string;
+      customerId?: number;
+    }
+  ) {
+    const normalizedSlug = slug.toLowerCase().trim();
+    const shop = await prisma.shop.findFirst({
+      where: {
+        OR: [{ slug: normalizedSlug }, { subdomain: normalizedSlug }],
+        isActive: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        hasDining: true,
+        tableCount: true,
+      },
+    });
+
+    if (!shop) {
+      throw new AppError('Shop not found or currently inactive.', 404);
+    }
+    if (!shop.hasDining || shop.tableCount <= 0) {
+      throw new AppError('Table pre-booking is only enabled for dine-in restaurants.', 400);
+    }
+
+    const tableNum = Number(data.tableNumber);
+    if (!Number.isInteger(tableNum) || tableNum < 1 || tableNum > shop.tableCount) {
+      throw new AppError(`Please select a valid table between 1 and ${shop.tableCount}.`, 400);
+    }
+
+    if (!data.customerName?.trim() || !data.customerPhone?.trim()) {
+      throw new AppError('Guest name and phone number are required to book a table.', 400);
+    }
+
+    if (!data.bookingDate?.trim() || !data.timeSlot?.trim()) {
+      throw new AppError('Booking date and time slot are required.', 400);
+    }
+
+    const existingBooking = await prisma.tableBooking.findFirst({
+      where: {
+        shopId: shop.id,
+        tableNumber: tableNum,
+        bookingDate: data.bookingDate.trim(),
+        timeSlot: data.timeSlot.trim(),
+        status: { in: ['CONFIRMED', 'SEATED'] },
+      },
+    });
+
+    if (existingBooking) {
+      throw new AppError(
+        `Table #${tableNum} is already booked for ${data.timeSlot} on ${data.bookingDate}. Please pick another table or slot.`,
+        409
+      );
+    }
+
+    const booking = await prisma.tableBooking.create({
+      data: {
+        shopId: shop.id,
+        tableNumber: tableNum,
+        customerId: data.customerId ?? null,
+        customerName: data.customerName.trim(),
+        customerPhone: data.customerPhone.trim(),
+        guests: Math.max(1, Math.min(20, Number(data.guests) || 2)),
+        bookingDate: data.bookingDate.trim(),
+        timeSlot: data.timeSlot.trim(),
+        status: 'CONFIRMED',
+        notes: data.notes?.trim() || null,
+      },
+    });
+
+    return {
+      booking,
+      shop: {
+        id: shop.id,
+        name: shop.name,
+        slug: shop.slug,
+      },
     };
   }
 }
