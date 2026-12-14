@@ -120,8 +120,14 @@ export class OrderService {
     }
 
     const orderType = dto.orderType === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN';
+    if (!shop.hasDining && !shop.hasTakeaway) {
+      throw new AppError('Ordering is currently disabled by this restaurant.', 400);
+    }
     if (orderType === 'TAKEAWAY' && !shop.hasTakeaway) {
       throw new AppError('Takeaway ordering is currently disabled by this restaurant.', 400);
+    }
+    if (orderType === 'DINE_IN' && !shop.hasDining) {
+      throw new AppError('Dine-in ordering is currently disabled by this restaurant.', 400);
     }
 
     const normalizedTableNumber =
@@ -1113,9 +1119,12 @@ export class OrderService {
           COUNT(*) FILTER (WHERE "createdAt" >= ${startOfMonth} AND "paymentStatus" = 'PAID' AND "orderStatus" != 'CANCELLED')::int as month_orders,
           COALESCE(SUM("totalAmount") FILTER (WHERE "createdAt" >= ${startOfMonth} AND "paymentStatus" = 'PAID' AND "orderStatus" != 'CANCELLED'), 0)::float as month_revenue,
           COUNT(*) FILTER (WHERE "orderStatus" != 'CANCELLED')::int as total_orders,
+          COUNT(*) FILTER (WHERE "paymentStatus" = 'PAID' AND "orderStatus" != 'CANCELLED')::int as paid_orders,
           COALESCE(SUM("totalAmount") FILTER (WHERE "paymentStatus" = 'PAID' AND "orderStatus" != 'CANCELLED'), 0)::float as total_revenue,
           COALESCE(SUM("discountAmount") FILTER (WHERE "paymentStatus" = 'PAID' AND "orderStatus" != 'CANCELLED'), 0)::float as total_discounts,
-          COUNT(*) FILTER (WHERE "orderStatus" IN ('PENDING', 'CONFIRMED', 'PREPARING', 'READY'))::int as active_orders
+          COUNT(*) FILTER (WHERE "orderStatus" IN ('PENDING', 'CONFIRMED', 'PREPARING', 'READY'))::int as active_orders,
+          COUNT(*) FILTER (WHERE "paymentMethod" = 'COUNTER' AND "paymentStatus" != 'PAID' AND "orderStatus" != 'CANCELLED')::int as pending_collection_count,
+          COALESCE(SUM("totalAmount") FILTER (WHERE "paymentMethod" = 'COUNTER' AND "paymentStatus" != 'PAID' AND "orderStatus" != 'CANCELLED'), 0)::float as pending_collection_amount
         FROM "orders"
         WHERE "shopId" = ${shopId};
       `,
@@ -1150,6 +1159,8 @@ export class OrderService {
       totalSales: totalRevenue,
       totalDiscounts,
       activeOrders: Number(row.active_orders || 0),
+      pendingCollectionCount: Number(row.pending_collection_count || 0),
+      pendingCollectionAmount: Number(row.pending_collection_amount || 0),
       currentToken: tokenRecord ? tokenRecord.lastSequence : 0,
     };
   }

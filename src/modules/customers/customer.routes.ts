@@ -15,6 +15,55 @@ router.use(authenticate, requireRole('CUSTOMER'));
 router.get('/orders', orderController.getMyOrders);
 router.get('/orders/:orderCode', orderController.getMyOrderByCode);
 
+// Customer Table Bookings
+router.get('/table-bookings', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const bookings = await prisma.tableBooking.findMany({
+      where: { customerId: req.user!.id },
+      orderBy: [{ bookingDate: 'desc' }, { createdAt: 'desc' }],
+      include: {
+        shop: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            address: true,
+            logoUrl: true,
+          },
+        },
+      },
+    });
+    sendSuccess(res, { bookings }, 'Customer table bookings retrieved', 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/table-bookings/:id/cancel', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const bookingId = parseInt(req.params.id, 10);
+    if (isNaN(bookingId)) {
+      throw new AppError('Invalid booking ID.', 400);
+    }
+    const existing = await prisma.tableBooking.findFirst({
+      where: { id: bookingId, customerId: req.user!.id },
+    });
+    if (!existing) {
+      throw new AppError('Table booking not found.', 404);
+    }
+    if (existing.status === 'CANCELLED' || existing.status === 'COMPLETED') {
+      throw new AppError(`Cannot cancel a ${existing.status.toLowerCase()} booking.`, 400);
+    }
+    const booking = await prisma.tableBooking.update({
+      where: { id: bookingId },
+      data: { status: 'CANCELLED' },
+    });
+    sendSuccess(res, { booking }, 'Table reservation cancelled successfully', 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Customer Profile
 router.get('/profile', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

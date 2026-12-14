@@ -449,8 +449,8 @@ export class PublicService {
           guests: true,
         },
       }),
-      // Also consider tables currently occupied by live active dine-in orders for today
-      targetDate === todayDate
+      // Only mark tables OCCUPIED from live orders when viewing immediate/current availability (no future slot selected)
+      targetDate === todayDate && !timeSlot
         ? prisma.order.findMany({
             where: {
               shopId: shop.id,
@@ -549,8 +549,31 @@ export class PublicService {
       throw new AppError('Guest name and phone number are required to book a table.', 400);
     }
 
+    const digitsOnly = data.customerPhone.replace(/\D/g, '');
+    const normalizedPhone =
+      digitsOnly.length === 12 && digitsOnly.startsWith('91')
+        ? digitsOnly.slice(2)
+        : digitsOnly;
+    if (!/^[6-9]\d{9}$/.test(normalizedPhone)) {
+      throw new AppError('Please enter a valid 10-digit mobile number.', 400);
+    }
+
     if (!data.bookingDate?.trim() || !data.timeSlot?.trim()) {
       throw new AppError('Booking date and time slot are required.', 400);
+    }
+
+    const todayDate = getBusinessDate();
+    if (data.bookingDate.trim() < todayDate) {
+      throw new AppError('Cannot book a table for a past date.', 400);
+    }
+
+    const requestedGuests = Math.max(1, Math.min(20, Number(data.guests) || 2));
+    const tableSeats = tableNum % 3 === 0 ? 6 : tableNum % 2 === 0 ? 4 : 2;
+    if (requestedGuests > tableSeats) {
+      throw new AppError(
+        `Table #${tableNum} seats up to ${tableSeats} guests. Please select a larger table for ${requestedGuests} guests.`,
+        400
+      );
     }
 
     const existingBooking = await prisma.tableBooking.findFirst({
@@ -576,8 +599,8 @@ export class PublicService {
         tableNumber: tableNum,
         customerId: data.customerId ?? null,
         customerName: data.customerName.trim(),
-        customerPhone: data.customerPhone.trim(),
-        guests: Math.max(1, Math.min(20, Number(data.guests) || 2)),
+        customerPhone: normalizedPhone,
+        guests: requestedGuests,
         bookingDate: data.bookingDate.trim(),
         timeSlot: data.timeSlot.trim(),
         status: 'CONFIRMED',

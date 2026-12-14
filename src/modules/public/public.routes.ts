@@ -1,6 +1,27 @@
-import { Router } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { publicController } from './public.controller';
 import { orderController } from '../orders/order.controller';
+import { verifyAccessToken } from '../../utils/jwt';
+
+function optionalAuth(req: Request, _res: Response, next: NextFunction): void {
+  try {
+    const authHeader = req.headers.authorization;
+    const token =
+      (authHeader && authHeader.startsWith('Bearer ') && authHeader.split(' ')[1]) ||
+      req.cookies?.accessToken;
+    if (token) {
+      const payload = verifyAccessToken(token);
+      req.user = {
+        id: parseInt(payload.sub, 10),
+        email: payload.email,
+        role: payload.role as any,
+      };
+    }
+  } catch {
+    // Treat as guest
+  }
+  next();
+}
 
 const router = Router();
 
@@ -16,7 +37,7 @@ router.get('/shops/:slug/menu', publicController.getMenu);
 router.post('/shops/:slug/scan', publicController.recordScan);
 router.get('/shops/:slug/coupons', orderController.getPublicShopCoupons);
 router.get('/shops/:slug/table-bookings', publicController.getTableAvailability);
-router.post('/shops/:slug/table-bookings', publicController.createTableBooking);
+router.post('/shops/:slug/table-bookings', optionalAuth, publicController.createTableBooking);
 router.get('/discount-check', orderController.checkDiscounts);
 
 // General public upload endpoint

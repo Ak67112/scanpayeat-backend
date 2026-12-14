@@ -7,7 +7,7 @@ import {
   verifyRazorpayWebhookSignatureAsync,
 } from '../../config/razorpay';
 import { generateDailyToken } from '../../utils/tokenGenerator';
-import { emitNewOrder } from '../../socket/socket.server';
+import { emitNewOrder, emitOrderStatusUpdate } from '../../socket/socket.server';
 import { AppError } from '../../middleware/error.middleware';
 import { VerifyPaymentDto } from './payment.dto';
 import { OrderStatus, PaymentStatus } from '@prisma/client';
@@ -67,19 +67,25 @@ export class PaymentService {
         },
       });
 
-      // Atomically generate shop token sequence (e.g. A101, A102)
-      const tokenNumber = await generateDailyToken(
-        tx,
-        payment.shopId,
-        payment.shop.name
-      );
+      const existingOrder = payment.order;
+      const isEndOfMealSettlement = Boolean(existingOrder.tokenNumber);
 
-      // Mark order = CONFIRMED & PAID with token
+      // Preserve existing token on end-of-meal payBill; otherwise generate fresh daily token
+      const tokenNumber =
+        existingOrder.tokenNumber ||
+        (await generateDailyToken(tx, payment.shopId, payment.shop.name));
+
+      const nextOrderStatus =
+        existingOrder.orderStatus === OrderStatus.PENDING
+          ? OrderStatus.CONFIRMED
+          : existingOrder.orderStatus;
+
+      // Mark order PAID (preserving non-PENDING orderStatus & original token)
       const updatedOrder = await tx.order.update({
         where: { id: payment.orderId },
         data: {
           paymentStatus: PaymentStatus.PAID,
-          orderStatus: OrderStatus.CONFIRMED,
+          orderStatus: nextOrderStatus,
           tokenNumber,
         },
         include: {
@@ -91,31 +97,44 @@ export class PaymentService {
       await tx.orderStatusHistory.create({
         data: {
           orderId: payment.orderId,
-          status: OrderStatus.CONFIRMED,
-          notes: 'Payment verified successfully via Razorpay',
+          status: nextOrderStatus,
+          notes: isEndOfMealSettlement
+            ? 'End-of-meal bill settled via Razorpay'
+            : 'Payment verified successfully via Razorpay',
         },
       });
 
-      return { order: updatedOrder, tokenNumber };
+      return { order: updatedOrder, tokenNumber, isEndOfMealSettlement };
     }, { timeout: 15000, maxWait: 10000 });
 
-    // 4. Realtime Notification to Shopkeeper Dashboard
-    emitNewOrder(payment.shopId, {
-      orderId: result.order.id,
-      orderCode: result.order.orderCode,
-      tokenNumber: result.tokenNumber,
-      tableNumber: result.order.tableNumber,
-      orderType: result.order.orderType,
-      paymentMethod: result.order.paymentMethod,
-      paymentStatus: result.order.paymentStatus,
-      subtotal: Number(result.order.subtotal),
-      discountAmount: Number(result.order.discountAmount || 0),
-      couponCode: result.order.couponCode,
-      discountReason: result.order.discountReason,
-      totalAmount: Number(result.order.totalAmount),
-      items: result.order.items,
-      createdAt: result.order.createdAt,
-    });
+    // 4. Realtime Notification to Shopkeeper Dashboard (new order vs bill settlement update)
+    if (result.isEndOfMealSettlement) {
+      emitOrderStatusUpdate(payment.shopId, result.order.id, {
+        orderId: result.order.id,
+        orderCode: result.order.orderCode,
+        status: result.order.orderStatus,
+        paymentStatus: result.order.paymentStatus,
+        tokenNumber: result.tokenNumber,
+        updatedAt: result.order.updatedAt,
+      });
+    } else {
+      emitNewOrder(payment.shopId, {
+        orderId: result.order.id,
+        orderCode: result.order.orderCode,
+        tokenNumber: result.tokenNumber,
+        tableNumber: result.order.tableNumber,
+        orderType: result.order.orderType,
+        paymentMethod: result.order.paymentMethod,
+        paymentStatus: result.order.paymentStatus,
+        subtotal: Number(result.order.subtotal),
+        discountAmount: Number(result.order.discountAmount || 0),
+        couponCode: result.order.couponCode,
+        discountReason: result.order.discountReason,
+        totalAmount: Number(result.order.totalAmount),
+        items: result.order.items,
+        createdAt: result.order.createdAt,
+      });
+    }
 
     return {
       success: true,
@@ -171,17 +190,21 @@ export class PaymentService {
               },
             });
 
-            const tokenNumber = await generateDailyToken(
-              tx,
-              payment.shopId,
-              payment.shop.name
-            );
+            const isEndOfMealSettlement = Boolean(payment.order.tokenNumber);
+            const tokenNumber =
+              payment.order.tokenNumber ||
+              (await generateDailyToken(tx, payment.shopId, payment.shop.name));
+
+            const nextOrderStatus =
+              payment.order.orderStatus === OrderStatus.PENDING
+                ? OrderStatus.CONFIRMED
+                : payment.order.orderStatus;
 
             const updatedOrder = await tx.order.update({
               where: { id: payment.orderId },
               data: {
                 paymentStatus: PaymentStatus.PAID,
-                orderStatus: OrderStatus.CONFIRMED,
+                orderStatus: nextOrderStatus,
                 tokenNumber,
               },
               include: { items: true },
@@ -190,19 +213,32 @@ export class PaymentService {
             await tx.orderStatusHistory.create({
               data: {
                 orderId: payment.orderId,
-                status: OrderStatus.CONFIRMED,
-                notes: 'Payment captured via Razorpay Webhook',
+                status: nextOrderStatus,
+                notes: isEndOfMealSettlement
+                  ? 'End-of-meal bill settled via Razorpay Webhook'
+                  : 'Payment captured via Razorpay Webhook',
               },
             });
 
-            emitNewOrder(payment.shopId, {
-              orderId: updatedOrder.id,
-              orderCode: updatedOrder.orderCode,
-              tokenNumber,
-              totalAmount: Number(updatedOrder.totalAmount),
-              items: updatedOrder.items,
-              createdAt: updatedOrder.createdAt,
-            });
+            if (isEndOfMealSettlement) {
+              emitOrderStatusUpdate(payment.shopId, updatedOrder.id, {
+                orderId: updatedOrder.id,
+                orderCode: updatedOrder.orderCode,
+                status: updatedOrder.orderStatus,
+                paymentStatus: updatedOrder.paymentStatus,
+                tokenNumber,
+                updatedAt: updatedOrder.updatedAt,
+              });
+            } else {
+              emitNewOrder(payment.shopId, {
+                orderId: updatedOrder.id,
+                orderCode: updatedOrder.orderCode,
+                tokenNumber,
+                totalAmount: Number(updatedOrder.totalAmount),
+                items: updatedOrder.items,
+                createdAt: updatedOrder.createdAt,
+              });
+            }
           }, { timeout: 15000, maxWait: 10000 });
         }
       }
