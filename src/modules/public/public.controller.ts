@@ -3,6 +3,17 @@ import { publicService } from './public.service';
 import { sendSuccess } from '../../utils/response';
 
 export class PublicController {
+  async searchCatalog(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const q = (req.query.q as string) || '';
+      const result = await publicService.searchCatalog(q);
+      res.setHeader('Cache-Control', 'public, max-age=5, s-maxage=10, stale-while-revalidate=30');
+      sendSuccess(res, result, 'Search results retrieved successfully', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async listShops(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const search = req.query.search as string | undefined;

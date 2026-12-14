@@ -16,6 +16,8 @@ export const createShopSchema = z.object({
   phone: z.string().optional(),
   hasDining: z.boolean().optional(),
   tableCount: z.number().int().min(0).max(500).optional(),
+  hasTakeaway: z.boolean().optional(),
+  requireOnlinePayment: z.boolean().optional(),
   isOrderingEnabled: z.boolean().optional(),
 });
 
@@ -37,6 +39,8 @@ export const updateShopSchema = z.object({
   phone: z.string().optional(),
   hasDining: z.boolean().optional(),
   tableCount: z.number().int().min(0).max(500).optional(),
+  hasTakeaway: z.boolean().optional(),
+  requireOnlinePayment: z.boolean().optional(),
   isOrderingEnabled: z.boolean().optional(),
   isActive: z.boolean().optional(),
 });

@@ -140,6 +140,59 @@ export class PublicService {
   }
 
   /**
+   * Public: Combined Search for both Hotels/Shops and Dishes
+   */
+  async searchCatalog(query: string) {
+    const q = (query || '').trim();
+    if (!q) {
+      const shops = await this.listShops();
+      return { shops, dishes: [] };
+    }
+
+    const [shops, rawDishes] = await Promise.all([
+      this.listShops({ search: q }),
+      prisma.product.findMany({
+        where: {
+          isAvailable: true,
+          shop: { isActive: true },
+          OR: [
+            { name: { contains: q, mode: 'insensitive' } },
+            { description: { contains: q, mode: 'insensitive' } },
+          ],
+        },
+        take: 12,
+        orderBy: { name: 'asc' },
+        select: {
+          id: true,
+          name: true,
+          price: true,
+          imageUrl: true,
+          description: true,
+          shop: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              district: true,
+              defaultPrepMinutes: true,
+              hasDining: true,
+              tableCount: true,
+              hasTakeaway: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const dishes = rawDishes.map((d) => ({
+      ...d,
+      price: Number(d.price),
+    }));
+
+    return { shops, dishes };
+  }
+
+  /**
    * Get public shop information by slug or subdomain
    */
   async getShopBySlug(slug: string) {
@@ -565,6 +618,22 @@ export class PublicService {
     const todayDate = getBusinessDate();
     if (data.bookingDate.trim() < todayDate) {
       throw new AppError('Cannot book a table for a past date.', 400);
+    }
+
+    if (data.bookingDate.trim() === todayDate) {
+      const slotMatch = data.timeSlot.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+      if (slotMatch) {
+        let hours = parseInt(slotMatch[1], 10);
+        const mins = parseInt(slotMatch[2], 10);
+        const ampm = slotMatch[3].toUpperCase();
+        if (ampm === 'PM' && hours !== 12) hours += 12;
+        if (ampm === 'AM' && hours === 12) hours = 0;
+        const slotDate = new Date();
+        slotDate.setHours(hours, mins, 0, 0);
+        if (slotDate.getTime() <= Date.now()) {
+          throw new AppError('Selected time slot has already passed for today. Please pick a future slot.', 400);
+        }
+      }
     }
 
     const requestedGuests = Math.max(1, Math.min(20, Number(data.guests) || 2));

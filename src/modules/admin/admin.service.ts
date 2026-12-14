@@ -49,6 +49,8 @@ export class AdminService {
         phone: dto.phone,
         hasDining: dto.hasDining ?? false,
         tableCount: dto.tableCount ?? 0,
+        hasTakeaway: dto.hasTakeaway ?? true,
+        requireOnlinePayment: dto.requireOnlinePayment ?? true,
         isOrderingEnabled: dto.isOrderingEnabled ?? true,
         qrUrl,
       },

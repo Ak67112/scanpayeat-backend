@@ -31,6 +31,7 @@ import { sendSuccess } from '../../utils/response';
 import { AppError } from '../../middleware/error.middleware';
 import { prisma } from '../../config/database';
 
+router.get('/search', publicController.searchCatalog);
 router.get('/shops', publicController.listShops);
 router.get('/shops/:slug', publicController.getShop);
 router.get('/shops/:slug/menu', publicController.getMenu);
