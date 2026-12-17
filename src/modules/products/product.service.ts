@@ -1,5 +1,6 @@
 import { prisma } from '../../config/database';
 import { AppError } from '../../middleware/error.middleware';
+import { resolveShopBranch } from '../../utils/branchHelper';
 import {
   CreateProductDto,
   UpdateProductDto,
@@ -7,8 +8,8 @@ import {
 } from './product.dto';
 
 export class ProductService {
-  async createProduct(shopId: number, dto: CreateProductDto) {
-    // Validate that category belongs to this shop
+  async createProduct(shopId: number, dto: CreateProductDto & { packingCharge?: number | null }, branchIdParam?: string) {
+    const branch = await resolveShopBranch(shopId, branchIdParam);
     const category = await prisma.category.findFirst({
       where: { id: dto.categoryId, shopId },
     });
@@ -20,10 +21,14 @@ export class ProductService {
     return prisma.product.create({
       data: {
         shopId,
+        branchId: category.branchId ?? branch.id,
         categoryId: dto.categoryId,
         name: dto.name,
         description: dto.description,
         price: dto.price,
+        ...(dto.packingCharge !== undefined && {
+          packingCharge: dto.packingCharge !== null ? Number(dto.packingCharge) : null,
+        }),
         imageUrl: dto.imageUrl || null,
         isAvailable: dto.isAvailable ?? true,
       },
@@ -31,15 +36,27 @@ export class ProductService {
         category: {
           select: { id: true, name: true },
         },
+        customizationGroups: {
+          include: {
+            group: {
+              include: { options: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] } },
+            },
+          },
+          orderBy: { sortOrder: 'asc' },
+        },
       },
     });
   }
 
   async getProducts(
     shopId: number,
-    params: { categoryId?: number; isAvailable?: boolean; search?: string }
+    params: { categoryId?: number; isAvailable?: boolean; search?: string; branchId?: string }
   ) {
-    const where: any = { shopId };
+    const branch = await resolveShopBranch(shopId, params.branchId, false);
+    const where: any = {
+      shopId,
+      OR: [{ branchId: branch.id }, { branchId: null }],
+    };
 
     if (params.categoryId) {
       where.categoryId = params.categoryId;
@@ -56,6 +73,14 @@ export class ProductService {
       include: {
         category: {
           select: { id: true, name: true },
+        },
+        customizationGroups: {
+          include: {
+            group: {
+              include: { options: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] } },
+            },
+          },
+          orderBy: { sortOrder: 'asc' },
         },
       },
       orderBy: { createdAt: 'desc' },

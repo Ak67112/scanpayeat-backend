@@ -12,6 +12,15 @@ import { emitNewOrder, emitOrderStatusUpdate } from '../../socket/socket.server'
 import { OrderStatus, PaymentStatus, Prisma, UserRole } from '@prisma/client';
 import { walletService } from '../wallets/wallet.service';
 import { generateDailyToken } from '../../utils/tokenGenerator';
+import { resolveShopBranch } from '../../utils/branchHelper';
+import { offerService } from '../enhancements/offer.service';
+import {
+  calculateOrderBill,
+  calculateDiscountAmount,
+  round2,
+  sanitizeNote,
+  validateAndPriceCustomizations,
+} from '../../utils/pricing';
 
 /**
  * Helper to check whether a coupon is applicable for a specific shop
@@ -119,37 +128,68 @@ export class OrderService {
       );
     }
 
+    const branch = await resolveShopBranch(shop.id, dto.branchId, false);
+    if (!branch.isOrderingEnabled) {
+      throw new AppError(
+        'Online ordering is currently turned off for this branch. Please check back shortly.',
+        400
+      );
+    }
+
     const orderType = dto.orderType === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN';
-    if (!shop.hasDining && !shop.hasTakeaway) {
-      throw new AppError('Ordering is currently disabled by this restaurant.', 400);
+    if (!branch.hasDining && !branch.hasTakeaway) {
+      throw new AppError('Ordering is currently disabled by this branch.', 400);
     }
-    if (orderType === 'TAKEAWAY' && !shop.hasTakeaway) {
-      throw new AppError('Takeaway ordering is currently disabled by this restaurant.', 400);
+    if (orderType === 'TAKEAWAY' && !branch.hasTakeaway) {
+      throw new AppError('Takeaway ordering is currently disabled by this branch.', 400);
     }
-    if (orderType === 'DINE_IN' && !shop.hasDining) {
-      throw new AppError('Dine-in ordering is currently disabled by this restaurant.', 400);
+    if (orderType === 'DINE_IN' && !branch.hasDining) {
+      throw new AppError('Dine-in ordering is currently disabled by this branch.', 400);
     }
 
     const normalizedTableNumber =
-      orderType === 'DINE_IN' && shop.hasDining && dto.tableNumber && String(dto.tableNumber).trim()
+      orderType === 'DINE_IN' && branch.hasDining && dto.tableNumber && String(dto.tableNumber).trim()
         ? String(dto.tableNumber).trim()
         : null;
 
     // 1.5 Strict Wallet & QR Payment check (fails if QR disabled or balance < minWalletLimit)
     await walletService.checkQrPaymentAllowed(shop.id);
 
-    // 2. Fetch and Validate Products strictly from DB
-    const requestedProductIds = dto.items.map((i) => i.productId);
+    // 2. Fetch and Validate Products strictly from DB (including customization groups)
+    const uniqueProductIds = Array.from(new Set(dto.items.map((i) => i.productId)));
     const dbProducts = await prisma.product.findMany({
       where: {
-        id: { in: requestedProductIds },
+        id: { in: uniqueProductIds },
         shopId: shop.id,
+      },
+      include: {
+        customizationGroups: {
+          orderBy: { sortOrder: 'asc' },
+          include: {
+            group: {
+              include: {
+                options: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] },
+              },
+            },
+          },
+        },
       },
     });
 
-    if (dbProducts.length !== requestedProductIds.length) {
+    if (dbProducts.length !== uniqueProductIds.length) {
       throw new AppError(
         'One or more selected products are invalid or do not belong to this shop.',
+        400
+      );
+    }
+
+    // Reject mixing items from different branches
+    const wrongBranchProducts = dbProducts.filter(
+      (p) => p.branchId !== null && p.branchId !== branch.id
+    );
+    if (wrongBranchProducts.length > 0) {
+      throw new AppError(
+        'Items from different branches cannot be combined in a single order.',
         400
       );
     }
@@ -164,177 +204,237 @@ export class OrderService {
       );
     }
 
-    // 3. Calculate Totals and prepare item snapshots
+    // 3. Validate customizations & calculate item snapshots
     const productMap = new Map(dbProducts.map((p) => [p.id, p]));
-    let subtotal = new Prisma.Decimal(0);
+    const billItems: Array<{
+      productId: number;
+      quantity: number;
+      basePrice: number;
+      optionsTotal: number;
+      itemPackingCharge: number | null;
+    }> = [];
 
     const snapshotItems = dto.items.map((item) => {
       const prod = productMap.get(item.productId)!;
-      const unitPrice = new Prisma.Decimal(prod.price);
-      const lineTotal = unitPrice.mul(item.quantity);
-      subtotal = subtotal.add(lineTotal);
+      const activeGroups = prod.customizationGroups
+        .filter((pcg) => pcg.group?.isActive)
+        .map((pcg) => ({
+          id: pcg.group.id,
+          name: pcg.group.name,
+          type: pcg.group.type as 'SINGLE' | 'MULTIPLE',
+          isMandatory: pcg.group.isMandatory,
+          minSelect: pcg.group.minSelect,
+          maxSelect: pcg.group.maxSelect,
+          options: pcg.group.options.map((opt) => ({
+            id: opt.id,
+            name: opt.name,
+            extraPrice: Number(opt.extraPrice),
+            isAvailable: opt.isAvailable,
+          })),
+        }));
+
+      const custValidation = validateAndPriceCustomizations(
+        activeGroups,
+        item.selectedOptionIds || []
+      );
+      if (!custValidation.valid) {
+        throw new AppError(custValidation.error || 'Invalid item customization', 400);
+      }
+
+      const basePriceNum = Number(prod.price);
+      const optionsTotalNum = custValidation.optionsTotal;
+      const unitPriceNum = round2(basePriceNum + optionsTotalNum);
+      const lineTotalNum = round2(unitPriceNum * item.quantity);
+
+      billItems.push({
+        productId: prod.id,
+        quantity: item.quantity,
+        basePrice: basePriceNum,
+        optionsTotal: optionsTotalNum,
+        itemPackingCharge: prod.packingCharge !== null ? Number(prod.packingCharge) : null,
+      });
 
       return {
         productId: prod.id,
         productName: prod.name,
-        unitPrice,
+        basePrice: new Prisma.Decimal(basePriceNum),
+        optionsTotal: new Prisma.Decimal(optionsTotalNum),
+        unitPrice: new Prisma.Decimal(unitPriceNum),
         quantity: item.quantity,
-        lineTotal,
+        lineTotal: new Prisma.Decimal(lineTotalNum),
+        ...(custValidation.selectedOptions.length > 0 && {
+          customizations: custValidation.selectedOptions as unknown as Prisma.InputJsonValue,
+        }),
+        notes: sanitizeNote(item.notes, 200),
       };
     });
 
-    const numSubtotal = Number(subtotal);
+    const numSubtotal = round2(
+      snapshotItems.reduce((sum, i) => sum + Number(i.lineTotal), 0)
+    );
+    const subtotal = new Prisma.Decimal(numSubtotal);
 
-    // 3.5 Calculate Discounts (Coupon code & Today's Milestone Customer Rewards)
-    let discountAmount = new Prisma.Decimal(0);
+    // 3.5 Evaluate Best Active Offer & Coupon (Subtotal -> Offer -> Coupon -> Packing -> Tax -> Total)
+    const offerEval = await offerService.evaluateBestOfferForOrder(
+      shop.id,
+      branch.id,
+      numSubtotal
+    );
+
+    let appliedOfferId: number | null = offerEval.appliedOffer?.id ?? null;
+    let appliedOfferTitle: string | null = offerEval.appliedOffer?.title ?? null;
+
+    let validatedCoupon: any = null;
     let appliedCouponCode: string | null = null;
     const discountReasons: string[] = [];
 
-    // A) Process Coupon if provided
+    if (offerEval.appliedOffer) {
+      discountReasons.push(
+        `Offer: ${offerEval.appliedOffer.title} (-₹${offerEval.appliedOffer.discountAmount})`
+      );
+    }
+
     if (dto.couponCode && dto.couponCode.trim()) {
       const cleanCode = dto.couponCode.trim().toUpperCase();
-      const coupon = await prisma.coupon.findUnique({
-        where: { code: cleanCode },
-      });
+      const coupon = await prisma.coupon.findUnique({ where: { code: cleanCode } });
 
       if (!coupon) {
-        throw new AppError('Invalid or expired coupon code.', 400);
+        throw new AppError('Invalid coupon code', 400);
+      }
+      if (!coupon.isActive) {
+        throw new AppError('Invalid coupon code', 400);
+      }
+      const now = new Date();
+      if (coupon.expiresAt && new Date(coupon.expiresAt) < now) {
+        throw new AppError('This coupon has expired', 400);
+      }
+      if (coupon.startsAt && new Date(coupon.startsAt) > now) {
+        throw new AppError('This coupon is not active yet', 400);
+      }
+      if (coupon.branchId && coupon.branchId !== branch.id) {
+        throw new AppError('Coupon not valid at this branch', 400);
       }
 
       const match = isCouponValidForShop(coupon, shop);
       if (!match.valid) {
-        throw new AppError(match.reason || `Coupon '${cleanCode}' is not applicable at this restaurant.`, 400);
+        throw new AppError('Coupon not valid at this branch', 400);
       }
 
-      if (numSubtotal >= Number(coupon.minOrderAmount)) {
-        let cDiscount = 0;
-        if (coupon.discountType === 'PERCENT') {
-          cDiscount = (numSubtotal * Number(coupon.discountValue)) / 100;
-          if (coupon.maxDiscount) {
-            cDiscount = Math.min(cDiscount, Number(coupon.maxDiscount));
-          }
-        } else {
-          cDiscount = Number(coupon.discountValue);
-        }
-        cDiscount = Math.min(numSubtotal, Math.round(cDiscount * 100) / 100);
-        if (cDiscount > 0) {
-          discountAmount = discountAmount.add(new Prisma.Decimal(cDiscount));
-          appliedCouponCode = cleanCode;
-          discountReasons.push(`Coupon: ${cleanCode} (-₹${cDiscount})`);
-          prisma.coupon
-            .update({
-              where: { id: coupon.id },
-              data: { usageCount: { increment: 1 } },
-            })
-            .catch(() => {});
-        }
+      if (coupon.totalUsageLimit && coupon.usageCount >= coupon.totalUsageLimit) {
+        throw new AppError('Coupon usage limit reached', 400);
       }
-    }
 
-    // B) Process Today's Milestone Customer Reward (e.g., 10th customer, 100th customer)
-    try {
-      const rewardRule = await prisma.shopRewardRule.findUnique({
-        where: { shopId: shop.id },
-      });
-
-      if (rewardRule && rewardRule.isActive && rewardRule.milestoneCount > 0) {
-        const now = new Date();
-        const isEarlyMorning = now.getHours() < 4;
-        const startOfToday = new Date(
-          now.getFullYear(),
-          now.getMonth(),
-          isEarlyMorning ? now.getDate() - 1 : now.getDate(),
-          4,
-          0,
-          0,
-          0
-        );
-
-        const todayPaidOrdersCount = await prisma.order.count({
+      if (coupon.perCustomerLimit && (customer?.id || dto.customerPhone)) {
+        const phone = dto.customerPhone?.replace(/\D/g, '').slice(-10);
+        const userUsageCount = await prisma.couponUsage.count({
           where: {
-            shopId: shop.id,
-            createdAt: { gte: startOfToday },
-            paymentStatus: { in: [PaymentStatus.PAID, PaymentStatus.PENDING] },
+            couponId: coupon.id,
+            status: 'APPLIED',
+            OR: [
+              ...(customer?.id ? [{ customerId: customer.id }] : []),
+              ...(phone ? [{ customerPhone: phone }] : []),
+            ],
           },
         });
-
-        const todayCustomerNumber = todayPaidOrdersCount + 1;
-        const targetMilestone = rewardRule.milestoneCount;
-
-        const isMilestoneMatch =
-          todayCustomerNumber === targetMilestone ||
-          (targetMilestone > 0 && todayCustomerNumber % targetMilestone === 0);
-
-        if (isMilestoneMatch && numSubtotal >= Number(rewardRule.minOrderAmount)) {
-          const remainingSubtotal = Math.max(0, numSubtotal - Number(discountAmount));
-          const mDiscount = Math.min(remainingSubtotal, Number(rewardRule.discountAmount));
-          if (mDiscount > 0) {
-            discountAmount = discountAmount.add(new Prisma.Decimal(mDiscount));
-            if (!appliedCouponCode) {
-              appliedCouponCode = `MILESTONE-${todayCustomerNumber}`;
-            }
-            discountReasons.push(
-              rewardRule.title
-                ? `${rewardRule.title} (-₹${mDiscount})`
-                : `Today's ${todayCustomerNumber}th Customer Celebration Reward (-₹${mDiscount})`
-            );
-          }
+        if (userUsageCount >= coupon.perCustomerLimit) {
+          throw new AppError('You have already used this coupon', 400);
         }
       }
-    } catch (err) {
-      console.warn('Milestone evaluation warning:', err);
+
+      if (numSubtotal < Number(coupon.minOrderAmount)) {
+        const diff = round2(Number(coupon.minOrderAmount) - numSubtotal);
+        throw new AppError(`Add ₹${diff} more to use this coupon`, 400);
+      }
+
+      validatedCoupon = coupon;
+      appliedCouponCode = cleanCode;
     }
 
-    // Cap total discount to subtotal
-    if (Number(discountAmount) > numSubtotal) {
-      discountAmount = new Prisma.Decimal(numSubtotal);
+    const bill = calculateOrderBill({
+      items: billItems,
+      orderType,
+      packingConfig: {
+        enabled: branch.packingChargeEnabled,
+        mode: branch.packingChargeMode as 'FIXED' | 'ITEM_WISE',
+        amount: Number(branch.packingChargeAmount || 0),
+        qtyRule: branch.packingChargeQtyRule as 'PER_ORDER' | 'PER_UNIT' | 'PER_LINE',
+      },
+      offerRule: offerEval.appliedOffer
+        ? {
+            discountType: offerEval.appliedOffer.discountType as 'PERCENT' | 'FIXED',
+            discountValue: offerEval.appliedOffer.discountValue,
+            minOrderAmount: 0,
+            maxDiscount: null,
+          }
+        : null,
+      couponRule: validatedCoupon
+        ? {
+            discountType: validatedCoupon.discountType as 'PERCENT' | 'FIXED',
+            discountValue: Number(validatedCoupon.discountValue),
+            minOrderAmount: Number(validatedCoupon.minOrderAmount),
+            maxDiscount: validatedCoupon.maxDiscount !== null ? Number(validatedCoupon.maxDiscount) : null,
+          }
+        : null,
+      gstEnabled: shop.gstEnabled,
+      cgstRate: Number(shop.cgstRate ?? 2.5),
+      sgstRate: Number(shop.sgstRate ?? 2.5),
+    });
+
+    if (validatedCoupon && bill.couponDiscount > 0) {
+      discountReasons.push(`Coupon: ${appliedCouponCode} (-₹${bill.couponDiscount})`);
     }
 
+    const offerDiscount = new Prisma.Decimal(bill.offerDiscount);
+    const discountAmount = new Prisma.Decimal(bill.couponDiscount);
+    const packingCharge = new Prisma.Decimal(bill.packingCharge);
     const discountReason = discountReasons.length > 0 ? discountReasons.join(' + ') : null;
-
-    // 3.8. Calculate taxable amount and GST (CGST + SGST) based on Shop's GST settings
-    const taxableAmountVal = Math.max(0, numSubtotal - Number(discountAmount));
-    let cgstRateVal = 0;
-    let sgstRateVal = 0;
-    let cgstAmountVal = 0;
-    let sgstAmountVal = 0;
-    let totalTaxVal = 0;
-
-    if (shop.gstEnabled) {
-      cgstRateVal = Number(shop.cgstRate ?? 2.5);
-      sgstRateVal = Number(shop.sgstRate ?? 2.5);
-      cgstAmountVal = Math.round(((taxableAmountVal * cgstRateVal) / 100) * 100) / 100;
-      sgstAmountVal = Math.round(((taxableAmountVal * sgstRateVal) / 100) * 100) / 100;
-      totalTaxVal = Math.round((cgstAmountVal + sgstAmountVal) * 100) / 100;
-    }
-
-    const finalAmountVal = Math.round((taxableAmountVal + totalTaxVal) * 100) / 100;
-    const totalAmount = new Prisma.Decimal(finalAmountVal);
-    const tax = new Prisma.Decimal(totalTaxVal);
-    const taxableAmount = new Prisma.Decimal(taxableAmountVal);
+    const totalAmount = new Prisma.Decimal(bill.totalAmount);
+    const tax = new Prisma.Decimal(bill.tax);
+    const taxableAmount = new Prisma.Decimal(bill.taxableAmount);
+    const cgstRateVal = shop.gstEnabled ? Number(shop.cgstRate ?? 2.5) : 0;
+    const sgstRateVal = shop.gstEnabled ? Number(shop.sgstRate ?? 2.5) : 0;
     const cgstRate = new Prisma.Decimal(cgstRateVal);
     const sgstRate = new Prisma.Decimal(sgstRateVal);
-    const cgstAmount = new Prisma.Decimal(cgstAmountVal);
-    const sgstAmount = new Prisma.Decimal(sgstAmountVal);
+    const cgstAmount = new Prisma.Decimal(bill.cgstAmount);
+    const sgstAmount = new Prisma.Decimal(bill.sgstAmount);
 
     // 4. Generate unique orderCode
     const orderCode = `ORD${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
 
     // 5. Branch on Pay ON / OFF & Dine-In Pay-After-Meal
-    // Dine-in orders can always choose COUNTER (pay after meal); Takeaway honors shop.requireOnlinePayment unless explicitly COUNTER when allowed
     const requirePay =
-      dto.paymentMethod === 'COUNTER' && (orderType === 'DINE_IN' || shop.requireOnlinePayment === false)
+      dto.paymentMethod === 'COUNTER' && (orderType === 'DINE_IN' || branch.requireOnlinePayment === false)
         ? false
         : dto.paymentMethod === 'ONLINE'
         ? true
-        : shop.requireOnlinePayment !== false;
+        : branch.requireOnlinePayment !== false;
 
-    const defaultPrepMinutes = shop.defaultPrepMinutes || 15;
+    const defaultPrepMinutes = branch.defaultPrepMinutes || shop.defaultPrepMinutes || 15;
     const estimatedReadyAt = new Date(Date.now() + defaultPrepMinutes * 60 * 1000);
+    const sanitizedOrderNotes = sanitizeNote(dto.notes, 200);
 
     // CASE A: Pay OFF / Dine-In Pay Later (Counter / Instant Token without Online Razorpay Payment)
     if (!requirePay) {
       const result = await prisma.$transaction(async (tx) => {
+        // Atomic offer usage increment for limited-customer offers (T13)
+        if (appliedOfferId) {
+          const offerRow = await tx.offer.findUnique({ where: { id: appliedOfferId } });
+          if (offerRow?.maxUsageCount !== null && offerRow?.maxUsageCount !== undefined) {
+            const updatedOffer = await tx.offer.updateMany({
+              where: { id: appliedOfferId, usageCount: { lt: offerRow.maxUsageCount } },
+              data: { usageCount: { increment: 1 } },
+            });
+            if (updatedOffer.count === 0) {
+              throw new AppError('Offer customer limit reached. Please refresh your cart.', 409);
+            }
+          } else {
+            await tx.offer.update({
+              where: { id: appliedOfferId },
+              data: { usageCount: { increment: 1 } },
+            });
+          }
+        }
+
         // Generate token immediately!
         const tokenNumber = await generateDailyToken(tx, shop.id, shop.name);
 
@@ -342,6 +442,7 @@ export class OrderService {
           data: {
             orderCode,
             shopId: shop.id,
+            branchId: branch.id,
             customerId: customer?.id ?? null,
             customerName: dto.customerName ?? customer?.name ?? 'Guest Customer',
             customerPhone: dto.customerPhone ?? null,
@@ -354,9 +455,13 @@ export class OrderService {
             orderStatus: OrderStatus.CONFIRMED,
             paymentStatus: PaymentStatus.PENDING,
             subtotal,
+            offerId: appliedOfferId,
+            offerTitle: appliedOfferTitle,
+            offerDiscount,
             discountAmount,
             couponCode: appliedCouponCode,
             discountReason,
+            packingCharge,
             taxableAmount,
             cgstRate,
             sgstRate,
@@ -364,7 +469,7 @@ export class OrderService {
             sgstAmount,
             tax,
             totalAmount,
-            notes: dto.notes ?? null,
+            notes: sanitizedOrderNotes,
             items: {
               create: snapshotItems,
             },
@@ -373,6 +478,22 @@ export class OrderService {
             items: true,
           },
         });
+
+        if (validatedCoupon) {
+          await tx.coupon.update({
+            where: { id: validatedCoupon.id },
+            data: { usageCount: { increment: 1 } },
+          });
+          await tx.couponUsage.create({
+            data: {
+              couponId: validatedCoupon.id,
+              orderId: createdOrder.id,
+              customerId: customer?.id ?? null,
+              customerPhone: dto.customerPhone?.replace(/\D/g, '').slice(-10) || null,
+              status: 'APPLIED',
+            },
+          });
+        }
 
         await tx.payment.create({
           data: {
@@ -440,12 +561,14 @@ export class OrderService {
           discountAmount: Number(result.order.discountAmount),
           couponCode: result.order.couponCode,
           discountReason: result.order.discountReason,
-          taxableAmount: taxableAmountVal,
+          taxableAmount: bill.taxableAmount,
           cgstRate: cgstRateVal,
           sgstRate: sgstRateVal,
-          cgstAmount: cgstAmountVal,
-          sgstAmount: sgstAmountVal,
-          tax: totalTaxVal,
+          cgstAmount: bill.cgstAmount,
+          sgstAmount: bill.sgstAmount,
+          tax: bill.tax,
+          packingCharge: bill.packingCharge,
+          offerDiscount: bill.offerDiscount,
           gstEnabled: shop.gstEnabled,
           items: result.order.items,
           shop: {
@@ -459,12 +582,14 @@ export class OrderService {
         totalAmount: Number(result.order.totalAmount),
         subtotal: Number(result.order.subtotal),
         discountAmount: Number(result.order.discountAmount),
-        taxableAmount: taxableAmountVal,
+        offerDiscount: Number(result.order.offerDiscount),
+        packingCharge: Number(result.order.packingCharge),
+        taxableAmount: bill.taxableAmount,
         cgstRate: cgstRateVal,
         sgstRate: sgstRateVal,
-        cgstAmount: cgstAmountVal,
-        sgstAmount: sgstAmountVal,
-        tax: totalTaxVal,
+        cgstAmount: bill.cgstAmount,
+        sgstAmount: bill.sgstAmount,
+        tax: bill.tax,
         gstEnabled: shop.gstEnabled,
         couponCode: result.order.couponCode,
         discountReason: result.order.discountReason,
@@ -481,7 +606,7 @@ export class OrderService {
 
     // CASE B: Pay ON (Online Razorpay Checkout — Token created strictly AFTER payment!)
     let razorpayOrderId = `rzp_mock_${Date.now()}`;
-    const amountInPaise = Math.round(finalAmountVal * 100);
+    const amountInPaise = Math.round(bill.totalAmount * 100);
 
     const { client: dynamicRzpClient, keyId: activeKeyId, isShopCustom } =
       await getRazorpayClientForShop(shop.id);
@@ -528,9 +653,13 @@ export class OrderService {
           orderStatus: OrderStatus.PENDING,
           paymentStatus: PaymentStatus.PENDING,
           subtotal,
+          offerId: appliedOfferId,
+          offerTitle: appliedOfferTitle,
+          offerDiscount,
           discountAmount,
           couponCode: appliedCouponCode,
           discountReason,
+          packingCharge,
           taxableAmount,
           cgstRate,
           sgstRate,
@@ -538,7 +667,7 @@ export class OrderService {
           sgstAmount,
           tax,
           totalAmount,
-          notes: dto.notes ?? null,
+          notes: sanitizedOrderNotes,
           items: {
             create: snapshotItems,
           },
@@ -582,12 +711,14 @@ export class OrderService {
         discountAmount: Number(order.discountAmount),
         couponCode: order.couponCode,
         discountReason: order.discountReason,
-        taxableAmount: taxableAmountVal,
+        taxableAmount: bill.taxableAmount,
         cgstRate: cgstRateVal,
         sgstRate: sgstRateVal,
-        cgstAmount: cgstAmountVal,
-        sgstAmount: sgstAmountVal,
-        tax: totalTaxVal,
+        cgstAmount: bill.cgstAmount,
+        sgstAmount: bill.sgstAmount,
+        tax: bill.tax,
+        packingCharge: bill.packingCharge,
+        offerDiscount: bill.offerDiscount,
         gstEnabled: shop.gstEnabled,
         items: order.items,
       },
@@ -599,12 +730,14 @@ export class OrderService {
       totalAmount: Number(order.totalAmount),
       subtotal: Number(order.subtotal),
       discountAmount: Number(order.discountAmount),
-      taxableAmount: taxableAmountVal,
+      offerDiscount: Number(order.offerDiscount),
+      packingCharge: Number(order.packingCharge),
+      taxableAmount: bill.taxableAmount,
       cgstRate: cgstRateVal,
       sgstRate: sgstRateVal,
-      cgstAmount: cgstAmountVal,
-      sgstAmount: sgstAmountVal,
-      tax: totalTaxVal,
+      cgstAmount: bill.cgstAmount,
+      sgstAmount: bill.sgstAmount,
+      tax: bill.tax,
       gstEnabled: shop.gstEnabled,
       couponCode: order.couponCode,
       discountReason: order.discountReason,
@@ -741,6 +874,21 @@ export class OrderService {
           changedByRole: changedBy.role,
         },
       });
+
+      // Restore coupon usage if order is cancelled
+      if (dto.status === OrderStatus.CANCELLED && existing.orderStatus !== OrderStatus.CANCELLED) {
+        const usage = await tx.couponUsage.findUnique({ where: { orderId: id } });
+        if (usage && usage.status === 'APPLIED') {
+          await tx.couponUsage.update({
+            where: { id: usage.id },
+            data: { status: 'RESTORED' },
+          });
+          await tx.coupon.update({
+            where: { id: usage.couponId },
+            data: { usageCount: { decrement: 1 } },
+          });
+        }
+      }
 
       return order;
     }, { timeout: 15000, maxWait: 10000 });
@@ -1171,8 +1319,12 @@ export class OrderService {
   async checkDiscounts(params: {
     shopId?: number;
     shopSlug?: string;
+    branchId?: number;
+    orderType?: 'DINE_IN' | 'TAKEAWAY';
     subtotal: number;
     couponCode?: string;
+    customerId?: number;
+    customerPhone?: string;
   }) {
     let resolvedShopId = params.shopId;
     if (!resolvedShopId && params.shopSlug) {
@@ -1189,21 +1341,47 @@ export class OrderService {
     }
 
     const subtotal = Math.max(0, Number(params.subtotal || 0));
-    let discountAmount = 0;
+    let offerDiscount = 0;
+    let couponDiscount = 0;
+    let appliedOffer: any = null;
     let appliedCoupon: any = null;
     let couponError: string | null = null;
+    let couponSuccessMessage: string | null = null;
+    let offerIneligibleNotices: Array<{ offerId: number; title: string; reason: string }> = [];
     const reasons: string[] = [];
 
-    // Check coupon
+    const branch = resolvedShopId
+      ? await resolveShopBranch(resolvedShopId, params.branchId, false).catch(() => null)
+      : null;
+
+    // 1. Evaluate active Offer first (Subtotal -> Offer -> Coupon -> Packing -> Tax -> Total)
+    if (resolvedShopId) {
+      const offerEval = await offerService.evaluateBestOfferForOrder(
+        resolvedShopId,
+        branch?.id,
+        subtotal
+      );
+      appliedOffer = offerEval.appliedOffer;
+      offerIneligibleNotices = offerEval.ineligibleNotices;
+      if (appliedOffer) {
+        offerDiscount = appliedOffer.discountAmount;
+        reasons.push(`Offer: ${appliedOffer.title} (-₹${offerDiscount})`);
+      }
+    }
+
+    const afterOfferSubtotal = round2(Math.max(0, subtotal - offerDiscount));
+
+    // 2. Check Coupon with exact validation messages
     if (params.couponCode && params.couponCode.trim()) {
       const cleanCode = params.couponCode.trim().toUpperCase();
       const coupon = await prisma.coupon.findUnique({
         where: { code: cleanCode },
       });
 
-      if (!coupon) {
-        couponError = 'Invalid or expired coupon code';
+      if (!coupon || !coupon.isActive) {
+        couponError = 'Invalid coupon code';
       } else {
+        const now = new Date();
         const targetShop = resolvedShopId
           ? await prisma.shop.findUnique({
               where: { id: resolvedShopId },
@@ -1211,7 +1389,7 @@ export class OrderService {
             })
           : null;
 
-        const match = targetShop
+        const shopMatch = targetShop
           ? isCouponValidForShop(coupon, targetShop)
           : {
               valid:
@@ -1221,105 +1399,72 @@ export class OrderService {
                 !coupon.targetDistrict,
             };
 
-        if (!match.valid) {
-          couponError = match.reason || `Coupon '${cleanCode}' is not applicable at this restaurant`;
-        } else if (subtotal < Number(coupon.minOrderAmount)) {
-          couponError = `Minimum order amount of ₹${coupon.minOrderAmount} required for ${cleanCode}`;
+        if (coupon.expiresAt && new Date(coupon.expiresAt) < now) {
+          couponError = 'This coupon has expired';
+        } else if (coupon.startsAt && new Date(coupon.startsAt) > now) {
+          couponError = 'This coupon is not active yet';
+        } else if (!shopMatch.valid || (coupon.branchId && branch && coupon.branchId !== branch.id)) {
+          couponError = 'Coupon not valid at this branch';
+        } else if (coupon.totalUsageLimit && coupon.usageCount >= coupon.totalUsageLimit) {
+          couponError = 'Coupon usage limit reached';
         } else {
-          let cDiscount = 0;
-          if (coupon.discountType === 'PERCENT') {
-            cDiscount = (subtotal * Number(coupon.discountValue)) / 100;
-            if (coupon.maxDiscount) {
-              cDiscount = Math.min(cDiscount, Number(coupon.maxDiscount));
+          let alreadyUsed = false;
+          if (coupon.perCustomerLimit && (params.customerId || params.customerPhone)) {
+            const phone = params.customerPhone?.replace(/\D/g, '').slice(-10);
+            const count = await prisma.couponUsage.count({
+              where: {
+                couponId: coupon.id,
+                status: 'APPLIED',
+                OR: [
+                  ...(params.customerId ? [{ customerId: params.customerId }] : []),
+                  ...(phone ? [{ customerPhone: phone }] : []),
+                ],
+              },
+            });
+            if (count >= coupon.perCustomerLimit) {
+              alreadyUsed = true;
             }
+          }
+
+          if (alreadyUsed) {
+            couponError = 'You have already used this coupon';
+          } else if (subtotal < Number(coupon.minOrderAmount)) {
+            const diff = round2(Number(coupon.minOrderAmount) - subtotal);
+            couponError = `Add ₹${diff} more to use this coupon`;
           } else {
-            cDiscount = Number(coupon.discountValue);
+            couponDiscount = calculateDiscountAmount(afterOfferSubtotal, {
+              discountType: coupon.discountType as 'PERCENT' | 'FIXED',
+              discountValue: Number(coupon.discountValue),
+              minOrderAmount: 0,
+              maxDiscount: coupon.maxDiscount !== null ? Number(coupon.maxDiscount) : null,
+            });
+            appliedCoupon = {
+              code: cleanCode,
+              discountAmount: couponDiscount,
+              type: coupon.discountType,
+              value: Number(coupon.discountValue),
+            };
+            couponSuccessMessage = `${cleanCode} applied – you saved ₹${couponDiscount.toFixed(2)}`;
+            reasons.push(`Coupon: ${cleanCode} (-₹${couponDiscount})`);
           }
-          cDiscount = Math.min(subtotal, Math.round(cDiscount * 100) / 100);
-          discountAmount += cDiscount;
-          appliedCoupon = {
-            code: cleanCode,
-            discountAmount: cDiscount,
-            type: coupon.discountType,
-            value: Number(coupon.discountValue),
-          };
-          reasons.push(`Coupon: ${cleanCode} (-₹${cDiscount})`);
         }
       }
     }
 
-    // Check Milestone rule
-    let milestoneInfo: any = null;
-    if (resolvedShopId) {
-      try {
-        const rule = await prisma.shopRewardRule.findUnique({
-          where: { shopId: resolvedShopId },
-        });
-
-        if (rule && rule.isActive && rule.milestoneCount > 0) {
-          const now = new Date();
-          const isEarlyMorning = now.getHours() < 4;
-          const startOfToday = new Date(
-            now.getFullYear(),
-            now.getMonth(),
-            isEarlyMorning ? now.getDate() - 1 : now.getDate(),
-            4,
-            0,
-            0,
-            0
-          );
-
-          const todayPaidOrdersCount = await prisma.order.count({
-            where: {
-              shopId: resolvedShopId,
-              createdAt: { gte: startOfToday },
-              paymentStatus: { in: [PaymentStatus.PAID, PaymentStatus.PENDING] },
-            },
-          });
-
-          const nextCustomerNumber = todayPaidOrdersCount + 1;
-          const isMilestoneMatch =
-            nextCustomerNumber === rule.milestoneCount ||
-            (rule.milestoneCount > 0 && nextCustomerNumber % rule.milestoneCount === 0);
-
-          const isEligible = isMilestoneMatch && subtotal >= Number(rule.minOrderAmount);
-          let mDiscount = 0;
-          if (isEligible) {
-            const remaining = Math.max(0, subtotal - discountAmount);
-            mDiscount = Math.min(remaining, Number(rule.discountAmount));
-            discountAmount += mDiscount;
-            reasons.push(
-              rule.title
-                ? `${rule.title} (-₹${mDiscount})`
-                : `Today's ${nextCustomerNumber}th Customer Celebration Reward (-₹${mDiscount})`
-            );
-          }
-
-          milestoneInfo = {
-            active: true,
-            todayCustomerNumber: nextCustomerNumber,
-            targetMilestone: rule.milestoneCount,
-            isEligible,
-            discountAmount: Number(rule.discountAmount),
-            minOrderAmount: Number(rule.minOrderAmount),
-            title: rule.title || `Today's ${rule.milestoneCount}th Customer Reward`,
-          };
-        }
-      } catch (err) {
-        console.warn('Milestone discount check warning:', err);
-      }
-    }
-
-    discountAmount = Math.min(subtotal, discountAmount);
-    const finalAmount = Math.max(0, subtotal - discountAmount);
+    const discountAmount = round2(Math.min(subtotal, offerDiscount + couponDiscount));
+    const finalAmount = round2(Math.max(0, subtotal - discountAmount));
 
     return {
       subtotal,
+      offerDiscount,
+      couponDiscount,
       discountAmount,
       finalAmount,
+      appliedOffer,
+      offerIneligibleNotices,
       appliedCoupon,
       couponError,
-      milestone: milestoneInfo,
+      couponSuccessMessage,
       reason: reasons.length > 0 ? reasons.join(' + ') : null,
     };
   }
@@ -1404,10 +1549,15 @@ export class OrderService {
     shopId: number,
     data: {
       code: string;
+      branchId?: number | null;
       discountType?: string;
       discountValue: number;
       minOrderAmount?: number;
       maxDiscount?: number;
+      startsAt?: string | null;
+      expiresAt?: string | null;
+      totalUsageLimit?: number | null;
+      perCustomerLimit?: number | null;
       isActive?: boolean;
     }
   ) {
@@ -1418,12 +1568,17 @@ export class OrderService {
     }
     const coupon = await prisma.coupon.create({
       data: {
-        shopId, // Tying strictly to this shopkeeper!
+        shopId,
+        branchId: data.branchId ?? null,
         code,
         discountType: data.discountType || 'FIXED',
         discountValue: data.discountValue,
         minOrderAmount: data.minOrderAmount ?? 0,
         maxDiscount: data.maxDiscount ?? null,
+        startsAt: data.startsAt ? new Date(data.startsAt) : null,
+        expiresAt: data.expiresAt ? new Date(data.expiresAt) : null,
+        totalUsageLimit: data.totalUsageLimit ?? null,
+        perCustomerLimit: data.perCustomerLimit ?? 1,
         isActive: data.isActive ?? true,
       },
     });
@@ -1433,6 +1588,40 @@ export class OrderService {
       isGlobal: false,
       canDelete: true,
     };
+  }
+
+  async updateShopCoupon(
+    shopId: number,
+    id: number,
+    data: Partial<{
+      isActive: boolean;
+      discountType: string;
+      discountValue: number;
+      minOrderAmount: number;
+      maxDiscount: number | null;
+      expiresAt: string | null;
+      totalUsageLimit: number | null;
+      perCustomerLimit: number | null;
+    }>
+  ) {
+    const existing = await prisma.coupon.findFirst({ where: { id, shopId } });
+    if (!existing) {
+      throw new AppError('Coupon not found or not editable by this shop', 404);
+    }
+    const updated = await prisma.coupon.update({
+      where: { id },
+      data: {
+        ...(data.isActive !== undefined && { isActive: Boolean(data.isActive) }),
+        ...(data.discountType !== undefined && { discountType: data.discountType }),
+        ...(data.discountValue !== undefined && { discountValue: data.discountValue }),
+        ...(data.minOrderAmount !== undefined && { minOrderAmount: data.minOrderAmount }),
+        ...(data.maxDiscount !== undefined && { maxDiscount: data.maxDiscount }),
+        ...(data.expiresAt !== undefined && { expiresAt: data.expiresAt ? new Date(data.expiresAt) : null }),
+        ...(data.totalUsageLimit !== undefined && { totalUsageLimit: data.totalUsageLimit }),
+        ...(data.perCustomerLimit !== undefined && { perCustomerLimit: data.perCustomerLimit }),
+      },
+    });
+    return { ...updated, isGlobal: false, canDelete: true };
   }
 
   /**

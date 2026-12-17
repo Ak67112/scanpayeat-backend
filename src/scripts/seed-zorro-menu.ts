@@ -295,26 +295,30 @@ async function seedZorroMenu() {
   let totalProductsAdded = 0;
 
   for (const catData of ZORRO_MENU) {
-    const category = await prisma.category.upsert({
+    const existingCat = await prisma.category.findFirst({
       where: {
-        shopId_name: {
-          shopId: shop.id,
-          name: catData.category,
-        },
-      },
-      update: {
-        description: catData.description,
-        sortOrder: catData.sortOrder,
-        isActive: true,
-      },
-      create: {
         shopId: shop.id,
         name: catData.category,
-        description: catData.description,
-        sortOrder: catData.sortOrder,
-        isActive: true,
       },
     });
+    const category = existingCat
+      ? await prisma.category.update({
+          where: { id: existingCat.id },
+          data: {
+            description: catData.description,
+            sortOrder: catData.sortOrder,
+            isActive: true,
+          },
+        })
+      : await prisma.category.create({
+          data: {
+            shopId: shop.id,
+            name: catData.category,
+            description: catData.description,
+            sortOrder: catData.sortOrder,
+            isActive: true,
+          },
+        });
 
     console.log(`Synced Category: "${category.name}" (ID: ${category.id})`);
 

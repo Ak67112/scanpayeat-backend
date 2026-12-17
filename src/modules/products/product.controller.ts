@@ -2,10 +2,15 @@ import { Request, Response, NextFunction } from 'express';
 import { productService } from './product.service';
 import { sendSuccess } from '../../utils/response';
 
+function extractBranchId(req: Request): string | undefined {
+  const val = req.body?.branchId ?? req.query?.branchId ?? req.headers['x-branch-id'];
+  return val !== undefined && val !== null && val !== '' ? String(Array.isArray(val) ? val[0] : val) : undefined;
+}
+
 export class ProductController {
   async createProduct(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const product = await productService.createProduct(req.shopId!, req.body);
+      const product = await productService.createProduct(req.shopId!, req.body, extractBranchId(req));
       sendSuccess(res, { product }, 'Product created successfully', 201);
     } catch (error) {
       next(error);
@@ -27,6 +32,7 @@ export class ProductController {
         categoryId,
         isAvailable,
         search,
+        branchId: extractBranchId(req),
       });
       sendSuccess(res, { products }, 'Products retrieved successfully', 200);
     } catch (error) {

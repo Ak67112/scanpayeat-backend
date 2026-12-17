@@ -1,25 +1,27 @@
 import { prisma } from '../../config/database';
 import { AppError } from '../../middleware/error.middleware';
+import { resolveShopBranch } from '../../utils/branchHelper';
 import { CreateCategoryDto, UpdateCategoryDto } from './category.dto';
 
 export class CategoryService {
-  async createCategory(shopId: number, dto: CreateCategoryDto) {
-    const existing = await prisma.category.findUnique({
+  async createCategory(shopId: number, dto: CreateCategoryDto, branchIdParam?: string) {
+    const branch = await resolveShopBranch(shopId, branchIdParam);
+    const existing = await prisma.category.findFirst({
       where: {
-        shopId_name: {
-          shopId,
-          name: dto.name,
-        },
+        shopId,
+        branchId: branch.id,
+        name: dto.name,
       },
     });
 
     if (existing) {
-      throw new AppError('A category with this name already exists in your shop.', 409);
+      throw new AppError('A category with this name already exists in this branch.', 409);
     }
 
     return prisma.category.create({
       data: {
         shopId,
+        branchId: branch.id,
         name: dto.name,
         description: dto.description,
         sortOrder: dto.sortOrder ?? 0,
@@ -27,9 +29,10 @@ export class CategoryService {
     });
   }
 
-  async getCategories(shopId: number) {
+  async getCategories(shopId: number, branchIdParam?: string) {
+    const branch = await resolveShopBranch(shopId, branchIdParam, false);
     return prisma.category.findMany({
-      where: { shopId },
+      where: { shopId, OR: [{ branchId: branch.id }, { branchId: null }] },
       include: {
         _count: {
           select: { products: true },
@@ -49,11 +52,11 @@ export class CategoryService {
     }
 
     if (dto.name && dto.name !== category.name) {
-      const existing = await prisma.category.findUnique({
-        where: { shopId_name: { shopId, name: dto.name } },
+      const existing = await prisma.category.findFirst({
+        where: { shopId, branchId: category.branchId, name: dto.name },
       });
       if (existing) {
-        throw new AppError('A category with this name already exists in your shop.', 409);
+        throw new AppError('A category with this name already exists in this branch.', 409);
       }
     }
 

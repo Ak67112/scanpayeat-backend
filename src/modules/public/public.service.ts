@@ -2,6 +2,16 @@ import { prisma } from '../../config/database';
 import { AppError } from '../../middleware/error.middleware';
 import { walletService } from '../wallets/wallet.service';
 import { getBusinessDate } from '../../utils/tokenGenerator';
+import {
+  ensureDefaultBranch,
+  resolveShopBranch,
+  syncBranchTables,
+  getCommonSettings,
+} from '../../utils/branchHelper';
+import {
+  getRazorpayClientForShop,
+  verifyRazorpaySignatureForShop,
+} from '../../config/razorpay';
 
 function evaluateQrStatusFromShopkeepers(shopkeepers: any[], isShopActive: boolean) {
   if (!isShopActive) {
@@ -277,9 +287,9 @@ export class PublicService {
   }
 
   /**
-   * Get full public menu (categories and available products) for a shop in a single parallel batch
+   * Get full public menu (categories, products with customizations, branches, tables, offers)
    */
-  async getShopMenu(slug: string) {
+  async getShopMenu(slug: string, branchIdParam?: string) {
     const normalizedSlug = slug.toLowerCase().trim();
 
     const shop = await prisma.shop.findFirst({
@@ -311,6 +321,7 @@ export class PublicService {
         cgstRate: true,
         sgstRate: true,
         gstNumber: true,
+        commonSettings: true,
         createdAt: true,
         shopkeepers: {
           where: { isActive: true },
@@ -330,14 +341,6 @@ export class PublicService {
           },
           take: 1,
         },
-        categories: {
-          where: { isActive: true },
-          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-        },
-        products: {
-          where: { isAvailable: true },
-          orderBy: { name: 'asc' },
-        },
         _count: {
           select: { reviews: true },
         },
@@ -348,18 +351,77 @@ export class PublicService {
       throw new AppError('Shop not found or currently inactive.', 404);
     }
 
-    const ratingAgg = await prisma.orderReview.aggregate({
-      where: { shopId: shop.id },
-      _avg: { rating: true },
-      _count: { rating: true },
-    });
+    const branches = (await ensureDefaultBranch(shop.id)).filter((b) => b.isActive);
+    const activeBranch = await resolveShopBranch(shop.id, branchIdParam, false);
+    const common = getCommonSettings(shop.commonSettings);
+
+    const [categories, products, tables, offers, ratingAgg] = await Promise.all([
+      prisma.category.findMany({
+        where: {
+          shopId: shop.id,
+          isActive: true,
+          ...(common.shareMenuAcrossBranches
+            ? {}
+            : { OR: [{ branchId: activeBranch.id }, { branchId: null }] }),
+        },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      }),
+      prisma.product.findMany({
+        where: {
+          shopId: shop.id,
+          isAvailable: true,
+          ...(common.shareMenuAcrossBranches
+            ? {}
+            : { OR: [{ branchId: activeBranch.id }, { branchId: null }] }),
+        },
+        include: {
+          customizationGroups: {
+            orderBy: { sortOrder: 'asc' },
+            include: {
+              group: {
+                include: {
+                  options: {
+                    orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+                  },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { name: 'asc' },
+      }),
+      activeBranch.tableCount > 0
+        ? syncBranchTables(shop.id, activeBranch.id, activeBranch.tableCount)
+        : Promise.resolve([]),
+      prisma.offer.findMany({
+        where: {
+          shopId: shop.id,
+          isActive: true,
+          OR: [{ branchId: activeBranch.id }, { branchId: null }],
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.orderReview.aggregate({
+        where: { shopId: shop.id },
+        _avg: { rating: true },
+        _count: { rating: true },
+      }),
+    ]);
 
     const { isQrActive, qrClosedReason } = evaluateQrStatusFromShopkeepers(shop.shopkeepers, true);
-    const { categories, products, shopkeepers, _count, ...shopFields } = shop;
+    const { shopkeepers, _count, ...shopFields } = shop;
 
     return {
       shop: {
         ...shopFields,
+        hasDining: activeBranch.hasDining,
+        tableCount: activeBranch.tableCount,
+        hasTakeaway: activeBranch.hasTakeaway,
+        requireOnlinePayment: activeBranch.requireOnlinePayment,
+        isOrderingEnabled: activeBranch.isOrderingEnabled,
+        defaultPrepMinutes: activeBranch.defaultPrepMinutes,
+        address: activeBranch.address || shopFields.address,
+        phone: activeBranch.phone || shopFields.phone,
         shopkeepers: shopkeepers.map((k) => ({
           id: k.id,
           name: k.name,
@@ -370,10 +432,65 @@ export class PublicService {
         averageRating: ratingAgg._avg.rating ? Number(ratingAgg._avg.rating.toFixed(1)) : 0,
         reviewCount: ratingAgg._count.rating || 0,
       },
+      branches: branches.map((b) => ({
+        id: b.id,
+        name: b.name,
+        slug: b.slug,
+        address: b.address,
+        phone: b.phone,
+        hours: b.hours,
+        isDefault: b.isDefault,
+        hasDining: b.hasDining,
+        tableCount: b.tableCount,
+        hasTakeaway: b.hasTakeaway,
+      })),
+      activeBranch: {
+        id: activeBranch.id,
+        name: activeBranch.name,
+        slug: activeBranch.slug,
+        address: activeBranch.address,
+        phone: activeBranch.phone,
+        hours: activeBranch.hours,
+      },
+      packingSettings: {
+        enabled: activeBranch.packingChargeEnabled,
+        mode: activeBranch.packingChargeMode,
+        amount: Number(activeBranch.packingChargeAmount),
+        qtyRule: activeBranch.packingChargeQtyRule,
+      },
+      bookingSettings: {
+        minBookingAmount: Number(activeBranch.tableBookingMinAmount),
+        refundPolicy: activeBranch.tableBookingRefundPolicy,
+        refundCutoffHours: activeBranch.tableBookingRefundCutoffHours,
+      },
+      tables,
+      offers: offers.map((o) => ({
+        ...o,
+        discountValue: Number(o.discountValue),
+        minOrderAmount: Number(o.minOrderAmount),
+        maxDiscount: o.maxDiscount !== null ? Number(o.maxDiscount) : null,
+      })),
       categories,
       products: products.map((p) => ({
         ...p,
         price: Number(p.price),
+        packingCharge: p.packingCharge !== null ? Number(p.packingCharge) : null,
+        customizationGroups: p.customizationGroups
+          .filter((pcg) => pcg.group?.isActive)
+          .map((pcg) => ({
+            id: pcg.group.id,
+            name: pcg.group.name,
+            type: pcg.group.type as 'SINGLE' | 'MULTIPLE',
+            isMandatory: pcg.group.isMandatory,
+            minSelect: pcg.group.minSelect,
+            maxSelect: pcg.group.maxSelect,
+            options: pcg.group.options.map((opt) => ({
+              id: opt.id,
+              name: opt.name,
+              extraPrice: Number(opt.extraPrice),
+              isAvailable: opt.isAvailable,
+            })),
+          })),
       })),
     };
   }
@@ -458,9 +575,14 @@ export class PublicService {
   }
 
   /**
-   * Public: Get BookMyShow-style dining table availability for a shop (only when hasDining = true)
+   * Public: Get dining table availability with table photos & live booking amount
    */
-  async getTableAvailability(slug: string, bookingDate?: string, timeSlot?: string) {
+  async getTableAvailability(
+    slug: string,
+    bookingDate?: string,
+    timeSlot?: string,
+    branchIdParam?: string
+  ) {
     const normalizedSlug = slug.toLowerCase().trim();
     const shop = await prisma.shop.findFirst({
       where: {
@@ -479,20 +601,28 @@ export class PublicService {
     if (!shop) {
       throw new AppError('Shop not found or currently inactive.', 404);
     }
-    if (!shop.hasDining || shop.tableCount <= 0) {
+
+    const branch = await resolveShopBranch(shop.id, branchIdParam, false);
+    if (!branch.hasDining || branch.tableCount <= 0) {
       throw new AppError('Table pre-booking is available only for restaurants with dining enabled.', 400);
     }
 
     const targetDate = bookingDate || getBusinessDate();
     const todayDate = getBusinessDate();
+    const now = new Date();
 
-    const [bookings, activeDineInOrders] = await Promise.all([
+    const [shopTables, bookings, activeDineInOrders] = await Promise.all([
+      syncBranchTables(shop.id, branch.id, branch.tableCount),
       prisma.tableBooking.findMany({
         where: {
           shopId: shop.id,
+          branchId: branch.id,
           bookingDate: targetDate,
           ...(timeSlot ? { timeSlot } : {}),
-          status: { in: ['CONFIRMED', 'SEATED'] },
+          OR: [
+            { status: { in: ['CONFIRMED', 'SEATED'] } },
+            { status: 'PENDING_PAYMENT', holdExpiresAt: { gt: now } },
+          ],
         },
         select: {
           id: true,
@@ -502,11 +632,11 @@ export class PublicService {
           guests: true,
         },
       }),
-      // Only mark tables OCCUPIED from live orders when viewing immediate/current availability (no future slot selected)
       targetDate === todayDate && !timeSlot
         ? prisma.order.findMany({
             where: {
               shopId: shop.id,
+              branchId: branch.id,
               tableNumber: { not: null },
               orderStatus: { in: ['CONFIRMED', 'PREPARING', 'READY'] },
               createdAt: { gte: new Date(Date.now() - 4 * 60 * 60 * 1000) },
@@ -527,15 +657,16 @@ export class PublicService {
       if (!isNaN(num) && num > 0) occupiedSet.add(num);
     }
 
-    const tables = Array.from({ length: shop.tableCount }, (_, idx) => {
-      const tableNum = idx + 1;
-      const booking = bookedTableMap.get(tableNum);
-      const isOccupiedNow = occupiedSet.has(tableNum);
+    const tables = shopTables.map((t) => {
+      const booking = bookedTableMap.get(t.tableNumber);
+      const isOccupiedNow = occupiedSet.has(t.tableNumber);
       const status = booking ? 'BOOKED' : isOccupiedNow ? 'OCCUPIED' : 'AVAILABLE';
       return {
-        tableNumber: tableNum,
-        label: `T${tableNum}`,
-        seats: tableNum % 3 === 0 ? 6 : tableNum % 2 === 0 ? 4 : 2,
+        id: t.id,
+        tableNumber: t.tableNumber,
+        label: t.label || `Table ${t.tableNumber}`,
+        seats: t.seats,
+        photoUrl: t.photoUrl,
         status,
         bookingStatus: booking?.status || null,
       };
@@ -546,8 +677,17 @@ export class PublicService {
         id: shop.id,
         name: shop.name,
         slug: shop.slug,
-        hasDining: shop.hasDining,
-        tableCount: shop.tableCount,
+        hasDining: branch.hasDining,
+        tableCount: branch.tableCount,
+      },
+      branch: {
+        id: branch.id,
+        name: branch.name,
+      },
+      bookingSettings: {
+        minBookingAmount: Number(branch.tableBookingMinAmount),
+        refundPolicy: branch.tableBookingRefundPolicy,
+        refundCutoffHours: branch.tableBookingRefundCutoffHours,
       },
       bookingDate: targetDate,
       timeSlot: timeSlot || null,
@@ -556,12 +696,13 @@ export class PublicService {
   }
 
   /**
-   * Public/Customer: Pre-book a dining table (only when hasDining = true)
+   * Public/Customer: Pre-book a dining table with 10-min slot hold & optional Razorpay deposit
    */
   async createTableBooking(
     slug: string,
     data: {
       tableNumber: number;
+      branchId?: number;
       customerName: string;
       customerPhone: string;
       guests?: number;
@@ -589,13 +730,15 @@ export class PublicService {
     if (!shop) {
       throw new AppError('Shop not found or currently inactive.', 404);
     }
-    if (!shop.hasDining || shop.tableCount <= 0) {
+
+    const branch = await resolveShopBranch(shop.id, data.branchId, false);
+    if (!branch.hasDining || branch.tableCount <= 0) {
       throw new AppError('Table pre-booking is only enabled for dine-in restaurants.', 400);
     }
 
     const tableNum = Number(data.tableNumber);
-    if (!Number.isInteger(tableNum) || tableNum < 1 || tableNum > shop.tableCount) {
-      throw new AppError(`Please select a valid table between 1 and ${shop.tableCount}.`, 400);
+    if (!Number.isInteger(tableNum) || tableNum < 1 || tableNum > branch.tableCount) {
+      throw new AppError(`Please select a valid table between 1 and ${branch.tableCount}.`, 400);
     }
 
     if (!data.customerName?.trim() || !data.customerPhone?.trim()) {
@@ -636,8 +779,11 @@ export class PublicService {
       }
     }
 
-    const requestedGuests = Math.max(1, Math.min(20, Number(data.guests) || 2));
-    const tableSeats = tableNum % 3 === 0 ? 6 : tableNum % 2 === 0 ? 4 : 2;
+    const requestedGuests = Math.max(1, Math.min(30, Number(data.guests) || 2));
+    const tableRecord = await prisma.shopTable.findFirst({
+      where: { shopId: shop.id, branchId: branch.id, tableNumber: tableNum },
+    });
+    const tableSeats = tableRecord?.seats || (tableNum % 3 === 0 ? 6 : tableNum % 2 === 0 ? 4 : 2);
     if (requestedGuests > tableSeats) {
       throw new AppError(
         `Table #${tableNum} seats up to ${tableSeats} guests. Please select a larger table for ${requestedGuests} guests.`,
@@ -645,46 +791,229 @@ export class PublicService {
       );
     }
 
-    const existingBooking = await prisma.tableBooking.findFirst({
-      where: {
-        shopId: shop.id,
-        tableNumber: tableNum,
-        bookingDate: data.bookingDate.trim(),
-        timeSlot: data.timeSlot.trim(),
-        status: { in: ['CONFIRMED', 'SEATED'] },
-      },
+    const bookingAmount = Number(branch.tableBookingMinAmount || 0);
+    const requiresPayment = bookingAmount > 0;
+    const now = new Date();
+    const holdExpiresAt = requiresPayment ? new Date(now.getTime() + 10 * 60 * 1000) : null;
+
+    // Atomic slot check & hold creation inside serializable transaction (prevents T09 race)
+    const booking = await prisma.$transaction(async (tx) => {
+      // Expire any stale holds for this slot first
+      await tx.tableBooking.updateMany({
+        where: {
+          shopId: shop.id,
+          branchId: branch.id,
+          tableNumber: tableNum,
+          bookingDate: data.bookingDate.trim(),
+          timeSlot: data.timeSlot.trim(),
+          status: 'PENDING_PAYMENT',
+          holdExpiresAt: { lte: now },
+        },
+        data: { status: 'EXPIRED', paymentStatus: 'FAILED' },
+      });
+
+      const conflict = await tx.tableBooking.findFirst({
+        where: {
+          shopId: shop.id,
+          branchId: branch.id,
+          tableNumber: tableNum,
+          bookingDate: data.bookingDate.trim(),
+          timeSlot: data.timeSlot.trim(),
+          status: { in: ['CONFIRMED', 'SEATED', 'PENDING_PAYMENT'] },
+        },
+      });
+
+      if (conflict) {
+        throw new AppError(
+          `Table #${tableNum} is already booked for ${data.timeSlot} on ${data.bookingDate}. Please pick another table or slot.`,
+          409
+        );
+      }
+
+      return tx.tableBooking.create({
+        data: {
+          shopId: shop.id,
+          branchId: branch.id,
+          tableNumber: tableNum,
+          customerId: data.customerId ?? null,
+          customerName: data.customerName.trim(),
+          customerPhone: normalizedPhone,
+          guests: requestedGuests,
+          bookingDate: data.bookingDate.trim(),
+          timeSlot: data.timeSlot.trim(),
+          bookingAmount,
+          paymentStatus: requiresPayment ? 'PENDING' : 'PAID',
+          status: requiresPayment ? 'PENDING_PAYMENT' : 'CONFIRMED',
+          holdExpiresAt,
+          notes: data.notes?.trim() || null,
+        },
+      });
     });
 
-    if (existingBooking) {
-      throw new AppError(
-        `Table #${tableNum} is already booked for ${data.timeSlot} on ${data.bookingDate}. Please pick another table or slot.`,
-        409
-      );
+    if (!requiresPayment) {
+      return {
+        requiresPayment: false,
+        booking,
+        shop: { id: shop.id, name: shop.name, slug: shop.slug },
+        branch: { id: branch.id, name: branch.name },
+      };
     }
 
-    const booking = await prisma.tableBooking.create({
+    // Create Razorpay order for the booking amount
+    try {
+      const { client, keyId } = await getRazorpayClientForShop(shop.id);
+      const rzpOrder = await client.orders.create({
+        amount: Math.round(bookingAmount * 100),
+        currency: 'INR',
+        receipt: `TBK-${booking.id}-${Date.now()}`,
+        notes: {
+          type: 'TABLE_BOOKING',
+          bookingId: String(booking.id),
+          shopId: String(shop.id),
+          branchId: String(branch.id),
+        },
+      });
+
+      const updatedBooking = await prisma.tableBooking.update({
+        where: { id: booking.id },
+        data: { razorpayOrderId: rzpOrder.id },
+      });
+
+      return {
+        requiresPayment: true,
+        booking: updatedBooking,
+        razorpayOrderId: rzpOrder.id,
+        key: keyId,
+        amount: bookingAmount,
+        currency: 'INR',
+        shop: { id: shop.id, name: shop.name, slug: shop.slug },
+        branch: { id: branch.id, name: branch.name },
+      };
+    } catch (err: any) {
+      // Release hold immediately if gateway fails
+      await prisma.tableBooking.update({
+        where: { id: booking.id },
+        data: { status: 'EXPIRED', paymentStatus: 'FAILED' },
+      });
+      throw new AppError(err?.message || 'Could not initialize table booking payment', 502);
+    }
+  }
+
+  async verifyTableBookingPayment(
+    slug: string,
+    data: {
+      bookingId: number;
+      razorpay_order_id: string;
+      razorpay_payment_id: string;
+      razorpay_signature: string;
+    }
+  ) {
+    const booking = await prisma.tableBooking.findFirst({
+      where: {
+        id: Number(data.bookingId),
+        shop: { OR: [{ slug: slug.toLowerCase() }, { subdomain: slug.toLowerCase() }] },
+      },
+    });
+    if (!booking) throw new AppError('Table booking not found', 404);
+
+    if (booking.status === 'CONFIRMED' && booking.paymentStatus === 'PAID') {
+      return { booking };
+    }
+
+    const isValid = await verifyRazorpaySignatureForShop(
+      booking.shopId,
+      data.razorpay_order_id,
+      data.razorpay_payment_id,
+      data.razorpay_signature
+    );
+
+    if (!isValid) {
+      await prisma.tableBooking.update({
+        where: { id: booking.id },
+        data: { status: 'EXPIRED', paymentStatus: 'FAILED' },
+      });
+      throw new AppError('Invalid payment signature. Slot released.', 400);
+    }
+
+    const confirmed = await prisma.tableBooking.update({
+      where: { id: booking.id },
       data: {
-        shopId: shop.id,
-        tableNumber: tableNum,
-        customerId: data.customerId ?? null,
-        customerName: data.customerName.trim(),
-        customerPhone: normalizedPhone,
-        guests: requestedGuests,
-        bookingDate: data.bookingDate.trim(),
-        timeSlot: data.timeSlot.trim(),
         status: 'CONFIRMED',
-        notes: data.notes?.trim() || null,
+        paymentStatus: 'PAID',
+        razorpayPaymentId: data.razorpay_payment_id,
+        holdExpiresAt: null,
       },
     });
 
-    return {
-      booking,
-      shop: {
-        id: shop.id,
-        name: shop.name,
-        slug: shop.slug,
+    return { booking: confirmed };
+  }
+
+  async failTableBookingPayment(slug: string, bookingId: number) {
+    const booking = await prisma.tableBooking.findFirst({
+      where: {
+        id: Number(bookingId),
+        shop: { OR: [{ slug: slug.toLowerCase() }, { subdomain: slug.toLowerCase() }] },
       },
-    };
+    });
+    if (!booking) throw new AppError('Table booking not found', 404);
+    if (booking.status !== 'PENDING_PAYMENT') return { booking };
+
+    const released = await prisma.tableBooking.update({
+      where: { id: booking.id },
+      data: { status: 'EXPIRED', paymentStatus: 'FAILED' },
+    });
+    return { booking: released };
+  }
+
+  async cancelTableBooking(
+    slug: string,
+    bookingId: number,
+    data: { customerPhone?: string; reason?: string }
+  ) {
+    const booking = await prisma.tableBooking.findFirst({
+      where: {
+        id: Number(bookingId),
+        shop: { OR: [{ slug: slug.toLowerCase() }, { subdomain: slug.toLowerCase() }] },
+      },
+      include: { branch: true },
+    });
+    if (!booking) throw new AppError('Table booking not found', 404);
+
+    if (data.customerPhone && booking.customerPhone !== data.customerPhone.replace(/\D/g, '').slice(-10)) {
+      throw new AppError('Phone number does not match this booking', 403);
+    }
+
+    if (['CANCELLED', 'REFUNDED', 'COMPLETED', 'EXPIRED'].includes(booking.status)) {
+      return { booking };
+    }
+
+    const policy = booking.branch?.tableBookingRefundPolicy || 'FULL';
+    const paidAmount = booking.paymentStatus === 'PAID' ? Number(booking.bookingAmount || 0) : 0;
+    let refundAmount = 0;
+    let refundStatus = 'NONE';
+
+    if (paidAmount > 0) {
+      if (policy === 'FULL') {
+        refundAmount = paidAmount;
+        refundStatus = 'PENDING';
+      } else if (policy === 'PARTIAL') {
+        refundAmount = Math.round(paidAmount * 50) / 100;
+        refundStatus = 'PENDING';
+      }
+    }
+
+    const updated = await prisma.tableBooking.update({
+      where: { id: booking.id },
+      data: {
+        status: 'CANCELLED',
+        refundAmount,
+        refundStatus,
+        cancelledAt: new Date(),
+        cancelReason: data.reason?.trim() || 'Cancelled by customer',
+      },
+    });
+
+    return { booking: updated };
   }
 }
 

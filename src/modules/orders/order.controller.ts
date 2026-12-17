@@ -112,19 +112,27 @@ export class OrderController {
     }
   }
 
-  // Public: Check Discounts & Milestone Rewards
+  // Public: Check Discounts & Offers
   async checkDiscounts(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const shopId = req.query.shopId ? parseInt(req.query.shopId as string, 10) : undefined;
       const shopSlug = req.query.shopSlug as string | undefined;
+      const branchId = req.query.branchId ? parseInt(req.query.branchId as string, 10) : undefined;
+      const orderType = req.query.orderType === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN';
       const subtotal = req.query.subtotal ? parseFloat(req.query.subtotal as string) : 0;
       const couponCode = req.query.couponCode as string | undefined;
+      const customerPhone = req.query.customerPhone as string | undefined;
+      const customerId = req.user?.role === 'CUSTOMER' ? req.user.id : undefined;
 
       const result = await orderService.checkDiscounts({
         shopId,
         shopSlug,
+        branchId,
+        orderType,
         subtotal,
         couponCode,
+        customerId,
+        customerPhone,
       });
       sendSuccess(res, result, 'Discount eligibility retrieved successfully', 200);
     } catch (error) {
@@ -167,6 +175,17 @@ export class OrderController {
     try {
       const coupon = await orderService.createShopCoupon(req.shopId!, req.body);
       sendSuccess(res, { coupon }, 'Coupon created successfully', 201);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Shopkeeper: Update Coupon
+  async updateCoupon(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const coupon = await orderService.updateShopCoupon(req.shopId!, id, req.body);
+      sendSuccess(res, { coupon }, 'Coupon updated successfully', 200);
     } catch (error) {
       next(error);
     }

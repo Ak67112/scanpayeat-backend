@@ -50,7 +50,8 @@ export class PublicController {
   async getMenu(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { slug } = req.params;
-      const menu = await publicService.getShopMenu(slug);
+      const branchId = req.query.branchId as string | undefined;
+      const menu = await publicService.getShopMenu(slug, branchId);
       res.setHeader('Cache-Control', 'public, max-age=5, s-maxage=15, stale-while-revalidate=60');
       sendSuccess(res, menu, 'Shop menu retrieved successfully', 200);
     } catch (error) {
@@ -63,7 +64,8 @@ export class PublicController {
       const { slug } = req.params;
       const date = req.query.date as string | undefined;
       const timeSlot = req.query.timeSlot as string | undefined;
-      const result = await publicService.getTableAvailability(slug, date, timeSlot);
+      const branchId = req.query.branchId as string | undefined;
+      const result = await publicService.getTableAvailability(slug, date, timeSlot, branchId);
       sendSuccess(res, result, 'Table availability retrieved successfully', 200);
     } catch (error) {
       next(error);
@@ -78,6 +80,36 @@ export class PublicController {
         customerId: req.user?.id,
       });
       sendSuccess(res, result, 'Table pre-booked successfully!', 201);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async verifyTableBooking(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { slug } = req.params;
+      const result = await publicService.verifyTableBookingPayment(slug, req.body);
+      sendSuccess(res, result, 'Table booking payment verified!', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async failTableBooking(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { slug, bookingId } = req.params;
+      const result = await publicService.failTableBookingPayment(slug, parseInt(bookingId, 10));
+      sendSuccess(res, result, 'Table booking hold released.', 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async cancelTableBooking(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { slug, bookingId } = req.params;
+      const result = await publicService.cancelTableBooking(slug, parseInt(bookingId, 10), req.body || {});
+      sendSuccess(res, result, 'Table booking cancelled.', 200);
     } catch (error) {
       next(error);
     }

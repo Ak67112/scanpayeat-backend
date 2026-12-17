@@ -93,6 +93,46 @@ export class PaymentService {
         },
       });
 
+      // Increment Offer & Coupon usage on confirmed online payment
+      if (!isEndOfMealSettlement && existingOrder.offerId) {
+        const offerRow = await tx.offer.findUnique({ where: { id: existingOrder.offerId } });
+        if (offerRow) {
+          if (offerRow.maxUsageCount !== null && offerRow.maxUsageCount !== undefined) {
+            await tx.offer.updateMany({
+              where: { id: offerRow.id, usageCount: { lt: offerRow.maxUsageCount } },
+              data: { usageCount: { increment: 1 } },
+            });
+          } else {
+            await tx.offer.update({
+              where: { id: offerRow.id },
+              data: { usageCount: { increment: 1 } },
+            });
+          }
+        }
+      }
+
+      if (!isEndOfMealSettlement && existingOrder.couponCode) {
+        const couponRow = await tx.coupon.findUnique({ where: { code: existingOrder.couponCode } });
+        if (couponRow) {
+          const existingUsage = await tx.couponUsage.findUnique({ where: { orderId: existingOrder.id } });
+          if (!existingUsage) {
+            await tx.coupon.update({
+              where: { id: couponRow.id },
+              data: { usageCount: { increment: 1 } },
+            });
+            await tx.couponUsage.create({
+              data: {
+                couponId: couponRow.id,
+                orderId: existingOrder.id,
+                customerId: existingOrder.customerId,
+                customerPhone: existingOrder.customerPhone?.replace(/\D/g, '').slice(-10) || null,
+                status: 'APPLIED',
+              },
+            });
+          }
+        }
+      }
+
       // Insert status history
       await tx.orderStatusHistory.create({
         data: {

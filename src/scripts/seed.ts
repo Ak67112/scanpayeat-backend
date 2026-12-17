@@ -60,16 +60,19 @@ async function seed() {
 
     const categories = [];
     for (const c of categoriesData) {
-      const cat = await prisma.category.upsert({
-        where: { shopId_name: { shopId: shop.id, name: c.name } },
-        update: {},
-        create: {
-          shopId: shop.id,
-          name: c.name,
-          description: c.description,
-          sortOrder: c.sortOrder,
-        },
+      let cat = await prisma.category.findFirst({
+        where: { shopId: shop.id, name: c.name },
       });
+      if (!cat) {
+        cat = await prisma.category.create({
+          data: {
+            shopId: shop.id,
+            name: c.name,
+            description: c.description,
+            sortOrder: c.sortOrder,
+          },
+        });
+      }
       categories.push(cat);
     }
     console.log(`📂 Seeded ${categories.length} categories.`);

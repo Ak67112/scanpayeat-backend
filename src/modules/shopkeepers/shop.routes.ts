@@ -8,6 +8,7 @@ import { productController } from '../products/product.controller';
 import { orderController } from '../orders/order.controller';
 import { walletController } from '../wallets/wallet.controller';
 import { shopSettingsController } from './shop-settings.controller';
+import enhancementRoutes from '../enhancements/enhancement.routes';
 import { upload, uploadImageToStorage } from '../../utils/uploader';
 import { sendSuccess } from '../../utils/response';
 import { AppError } from '../../middleware/error.middleware';
@@ -28,6 +29,7 @@ const router = Router();
 
 // Protect all /api/shop routes: Must be authenticated Shopkeeper (or Admin with shop scope), and enforce shopScope
 router.use(authenticate, requireRole('SHOPKEEPER', 'ADMIN'), shopScope);
+router.use(enhancementRoutes);
 
 // --- Shopkeeper Wallet Routes ---
 router.get('/wallet', walletController.getMyWallet);
@@ -118,6 +120,7 @@ router.get('/reward-rules', orderController.getRewardRule);
 router.put('/reward-rules', orderController.updateRewardRule);
 router.get('/coupons', orderController.getCoupons);
 router.post('/coupons', orderController.createCoupon);
+router.patch('/coupons/:id', orderController.updateCoupon);
 router.delete('/coupons/:id', orderController.deleteCoupon);
 
 // --- Kitchen Ordering Status ON/OFF Toggle ---
