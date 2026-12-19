@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+const indianPhoneRegex = /^(\+91[\s-]?)?[6-9]\d{9}$/;
+
 export const createShopSchema = z.object({
   name: z.string().min(2, 'Shop name must be at least 2 characters'),
   slug: z
@@ -10,10 +12,10 @@ export const createShopSchema = z.object({
     .string()
     .min(2)
     .regex(/^[a-z0-9-]+$/, 'Subdomain must be lowercase alphanumeric with hyphens'),
-  address: z.string().optional(),
+  address: z.string().trim().min(5, 'Complete address (street, area, city) is required'),
   state: z.string().optional(),
   district: z.string().optional(),
-  phone: z.string().optional(),
+  phone: z.string().trim().regex(indianPhoneRegex, 'Valid 10-digit Indian phone number (or +91) is required'),
   hasDining: z.boolean().optional(),
   tableCount: z.number().int().min(0).max(500).optional(),
   hasTakeaway: z.boolean().optional(),
@@ -33,10 +35,10 @@ export const updateShopSchema = z.object({
     .min(2)
     .regex(/^[a-z0-9-]+$/, 'Subdomain must be lowercase alphanumeric with hyphens')
     .optional(),
-  address: z.string().optional(),
+  address: z.string().trim().min(5, 'Complete address (street, area, city) is required').optional(),
   state: z.string().optional(),
   district: z.string().optional(),
-  phone: z.string().optional(),
+  phone: z.string().trim().regex(indianPhoneRegex, 'Valid 10-digit Indian phone number (or +91) is required').optional(),
   hasDining: z.boolean().optional(),
   tableCount: z.number().int().min(0).max(500).optional(),
   hasTakeaway: z.boolean().optional(),
