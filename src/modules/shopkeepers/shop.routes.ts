@@ -23,7 +23,7 @@ import {
   updateProductSchema,
   updateProductAvailabilitySchema,
 } from '../products/product.dto';
-import { updateOrderStatusSchema } from '../orders/order.dto';
+import { updateOrderStatusSchema, manualPosOrderSchema } from '../orders/order.dto';
 
 const router = Router();
 
@@ -107,6 +107,11 @@ router.post(
 // --- Order Management & Real-time Sales Stats ---
 router.get('/stats', orderController.getShopStats);
 router.get('/orders', orderController.getShopOrders);
+router.post(
+  '/orders/manual',
+  validateRequest({ body: manualPosOrderSchema }),
+  orderController.createManualPosOrder
+);
 router.get('/orders/:id', orderController.getShopOrderById);
 router.patch(
   '/orders/:id/status',

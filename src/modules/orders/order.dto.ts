@@ -38,6 +38,23 @@ export const createOrderReviewSchema = z.object({
   comment: z.string().max(500).optional(),
 });
 
+export const manualPosOrderSchema = z.object({
+  branchId: z.number().int().positive().optional(),
+  orderType: z.enum(['DINE_IN', 'TAKEAWAY']).default('TAKEAWAY'),
+  tableNumber: z.string().max(30).optional(),
+  paymentMethod: z.enum(['CASH', 'UPI', 'CARD', 'COUNTER']).default('CASH'),
+  paymentStatus: z.enum(['PAID', 'PENDING']).default('PAID'),
+  markCompleted: z.boolean().optional().default(false),
+  applyPackingCharge: z.boolean().optional().default(true),
+  discountType: z.enum(['FIXED', 'PERCENT']).optional(),
+  discountValue: z.number().min(0).optional().default(0),
+  customerName: z.string().max(80).optional(),
+  customerPhone: z.string().max(20).optional(),
+  notes: z.string().max(200).optional(),
+  items: z.array(checkoutItemSchema).min(1, 'Bill must contain at least 1 item'),
+});
+
 export type CheckoutDto = z.infer<typeof checkoutSchema>;
 export type UpdateOrderStatusDto = z.infer<typeof updateOrderStatusSchema>;
 export type CreateOrderReviewDto = z.infer<typeof createOrderReviewSchema>;
+export type ManualPosOrderDto = z.infer<typeof manualPosOrderSchema>;

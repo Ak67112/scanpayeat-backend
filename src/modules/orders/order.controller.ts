@@ -78,6 +78,20 @@ export class OrderController {
     }
   }
 
+  // Shopkeeper: Create Manual POS Bill
+  async createManualPosOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await orderService.createManualPosOrder(
+        req.shopId!,
+        req.body,
+        { id: req.user!.id, role: req.user!.role }
+      );
+      sendSuccess(res, result, 'Manual POS bill created successfully', 201);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   // Customer: Order History
   async getMyOrders(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {

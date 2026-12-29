@@ -7,7 +7,7 @@ import {
 } from '../../config/razorpay';
 import { env } from '../../config/env';
 import { AppError } from '../../middleware/error.middleware';
-import { CheckoutDto, UpdateOrderStatusDto, CreateOrderReviewDto } from './order.dto';
+import { CheckoutDto, UpdateOrderStatusDto, CreateOrderReviewDto, ManualPosOrderDto } from './order.dto';
 import { emitNewOrder, emitOrderStatusUpdate } from '../../socket/socket.server';
 import { OrderStatus, PaymentStatus, Prisma, UserRole } from '@prisma/client';
 import { walletService } from '../wallets/wallet.service';
@@ -1681,6 +1681,243 @@ export class OrderService {
         !c.targetState &&
         !c.targetDistrict,
     }));
+  }
+
+  /**
+   * Shopkeeper: Create Manual POS / Walk-In Billing Order & Generate Token
+   */
+  async createManualPosOrder(
+    shopId: number,
+    dto: ManualPosOrderDto,
+    staff: { id: number; role: UserRole }
+  ) {
+    const shop = await prisma.shop.findUnique({ where: { id: shopId } });
+    if (!shop) {
+      throw new AppError('Shop not found', 404);
+    }
+
+    const branch = await resolveShopBranch(shop.id, dto.branchId, false);
+    const uniqueProductIds = Array.from(new Set(dto.items.map((i) => i.productId)));
+    const dbProducts = await prisma.product.findMany({
+      where: { id: { in: uniqueProductIds }, shopId: shop.id },
+      include: {
+        customizationGroups: {
+          orderBy: { sortOrder: 'asc' },
+          include: {
+            group: {
+              include: {
+                options: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (dbProducts.length !== uniqueProductIds.length) {
+      throw new AppError('One or more selected menu items are invalid for this shop.', 400);
+    }
+
+    const productMap = new Map(dbProducts.map((p) => [p.id, p]));
+    const billItems: Array<{
+      productId: number;
+      quantity: number;
+      basePrice: number;
+      optionsTotal: number;
+      itemPackingCharge: number | null;
+    }> = [];
+
+    const snapshotItems = dto.items.map((item) => {
+      const prod = productMap.get(item.productId)!;
+      const activeGroups = prod.customizationGroups
+        .filter((pcg) => pcg.group?.isActive)
+        .map((pcg) => ({
+          id: pcg.group.id,
+          name: pcg.group.name,
+          type: pcg.group.type as 'SINGLE' | 'MULTIPLE',
+          isMandatory: pcg.group.isMandatory,
+          minSelect: pcg.group.minSelect,
+          maxSelect: pcg.group.maxSelect,
+          options: pcg.group.options.map((opt) => ({
+            id: opt.id,
+            name: opt.name,
+            extraPrice: Number(opt.extraPrice),
+            isAvailable: opt.isAvailable,
+          })),
+        }));
+
+      const custValidation = validateAndPriceCustomizations(
+        activeGroups,
+        item.selectedOptionIds || []
+      );
+      if (!custValidation.valid) {
+        throw new AppError(custValidation.error || 'Invalid item customization', 400);
+      }
+
+      const basePriceNum = Number(prod.price);
+      const optionsTotalNum = custValidation.optionsTotal;
+      const unitPriceNum = round2(basePriceNum + optionsTotalNum);
+      const lineTotalNum = round2(unitPriceNum * item.quantity);
+
+      billItems.push({
+        productId: prod.id,
+        quantity: item.quantity,
+        basePrice: basePriceNum,
+        optionsTotal: optionsTotalNum,
+        itemPackingCharge: prod.packingCharge !== null ? Number(prod.packingCharge) : null,
+      });
+
+      return {
+        productId: prod.id,
+        productName: prod.name,
+        basePrice: new Prisma.Decimal(basePriceNum),
+        optionsTotal: new Prisma.Decimal(optionsTotalNum),
+        unitPrice: new Prisma.Decimal(unitPriceNum),
+        quantity: item.quantity,
+        lineTotal: new Prisma.Decimal(lineTotalNum),
+        ...(custValidation.selectedOptions.length > 0 && {
+          customizations: custValidation.selectedOptions as unknown as Prisma.InputJsonValue,
+        }),
+        notes: sanitizeNote(item.notes, 200),
+      };
+    });
+
+    const manualDiscountVal = Number(dto.discountValue || 0);
+    const hasManualDiscount = manualDiscountVal > 0 && dto.discountType;
+
+    const bill = calculateOrderBill({
+      items: billItems,
+      orderType: dto.orderType,
+      packingConfig: {
+        enabled: dto.applyPackingCharge !== false && branch.packingChargeEnabled,
+        mode: branch.packingChargeMode as 'FIXED' | 'ITEM_WISE',
+        amount: Number(branch.packingChargeAmount || 0),
+        qtyRule: branch.packingChargeQtyRule as 'PER_ORDER' | 'PER_UNIT' | 'PER_LINE',
+      },
+      offerRule: hasManualDiscount
+        ? {
+            discountType: dto.discountType!,
+            discountValue: manualDiscountVal,
+          }
+        : null,
+      couponRule: null,
+      gstEnabled: shop.gstEnabled,
+      cgstRate: Number(shop.cgstRate ?? 2.5),
+      sgstRate: Number(shop.sgstRate ?? 2.5),
+    });
+
+    const orderCode = `POS${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const prepMinutes = branch.defaultPrepMinutes || shop.defaultPrepMinutes || 15;
+    const estimatedReadyAt = new Date(Date.now() + prepMinutes * 60 * 1000);
+    const nextOrderStatus = dto.markCompleted ? OrderStatus.COMPLETED : OrderStatus.CONFIRMED;
+    const nextPaymentStatus =
+      dto.paymentMethod === 'COUNTER' || dto.paymentStatus === 'PENDING'
+        ? PaymentStatus.PENDING
+        : PaymentStatus.PAID;
+
+    const normalizedTable =
+      dto.orderType === 'DINE_IN' && dto.tableNumber?.trim() ? dto.tableNumber.trim() : null;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const tokenNumber = await generateDailyToken(tx, shop.id, shop.name);
+
+      const createdOrder = await tx.order.create({
+        data: {
+          orderCode,
+          shopId: shop.id,
+          branchId: branch.id,
+          customerName: dto.customerName?.trim() || 'Walk-in Customer',
+          customerPhone: dto.customerPhone?.trim() || null,
+          tableNumber: normalizedTable,
+          orderType: dto.orderType,
+          paymentMethod: dto.paymentMethod,
+          estimatedPrepMinutes: prepMinutes,
+          estimatedReadyAt,
+          tokenNumber,
+          orderStatus: nextOrderStatus,
+          paymentStatus: nextPaymentStatus,
+          subtotal: new Prisma.Decimal(bill.subtotal),
+          offerDiscount: new Prisma.Decimal(0),
+          discountAmount: new Prisma.Decimal(bill.offerDiscount),
+          discountReason:
+            bill.offerDiscount > 0 ? `POS Manual Discount (-₹${bill.offerDiscount})` : null,
+          packingCharge: new Prisma.Decimal(bill.packingCharge),
+          taxableAmount: new Prisma.Decimal(bill.taxableAmount),
+          cgstRate: new Prisma.Decimal(shop.gstEnabled ? Number(shop.cgstRate ?? 2.5) : 0),
+          sgstRate: new Prisma.Decimal(shop.gstEnabled ? Number(shop.sgstRate ?? 2.5) : 0),
+          cgstAmount: new Prisma.Decimal(bill.cgstAmount),
+          sgstAmount: new Prisma.Decimal(bill.sgstAmount),
+          tax: new Prisma.Decimal(bill.tax),
+          totalAmount: new Prisma.Decimal(bill.totalAmount),
+          notes: sanitizeNote(dto.notes, 200),
+          items: { create: snapshotItems },
+        },
+        include: { items: true },
+      });
+
+      await tx.payment.create({
+        data: {
+          orderId: createdOrder.id,
+          shopId: shop.id,
+          amount: new Prisma.Decimal(bill.totalAmount),
+          currency: 'INR',
+          provider: dto.paymentMethod,
+          status: nextPaymentStatus,
+        },
+      });
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: createdOrder.id,
+          status: nextOrderStatus,
+          notes: `POS Manual Bill (${dto.paymentMethod})`,
+          changedById: staff.id,
+          changedByRole: staff.role,
+        },
+      });
+
+      return createdOrder;
+    }, { timeout: 15000, maxWait: 10000 });
+
+    emitNewOrder(shop.id, {
+      orderId: result.id,
+      orderCode: result.orderCode,
+      tokenNumber: result.tokenNumber,
+      tableNumber: result.tableNumber,
+      orderType: result.orderType,
+      paymentMethod: result.paymentMethod,
+      paymentStatus: result.paymentStatus,
+      subtotal: Number(result.subtotal),
+      discountAmount: Number(result.discountAmount || 0),
+      discountReason: result.discountReason,
+      totalAmount: Number(result.totalAmount),
+      items: result.items,
+      createdAt: result.createdAt,
+    });
+
+    return {
+      order: {
+        ...result,
+        subtotal: Number(result.subtotal),
+        discountAmount: Number(result.discountAmount),
+        packingCharge: Number(result.packingCharge),
+        taxableAmount: Number(result.taxableAmount || 0),
+        cgstRate: Number(result.cgstRate),
+        sgstRate: Number(result.sgstRate),
+        cgstAmount: Number(result.cgstAmount),
+        sgstAmount: Number(result.sgstAmount),
+        tax: Number(result.tax),
+        totalAmount: Number(result.totalAmount),
+        total: Number(result.totalAmount),
+        items: result.items.map((it) => ({
+          ...it,
+          basePrice: Number(it.basePrice),
+          optionsTotal: Number(it.optionsTotal),
+          unitPrice: Number(it.unitPrice),
+          lineTotal: Number(it.lineTotal),
+        })),
+      },
+    };
   }
 }
 

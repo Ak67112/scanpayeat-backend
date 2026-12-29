@@ -151,6 +151,7 @@ export class AdminService {
     const [
       totalScans,
       scansToday,
+      tableScansToday,
       scansWeek,
       scansMonth,
       scanGroups,
@@ -158,6 +159,14 @@ export class AdminService {
     ] = await Promise.all([
       prisma.qrScan.count({ where: { shopId } }),
       prisma.qrScan.count({ where: { shopId, createdAt: { gte: startOfToday } } }),
+      prisma.qrScan.count({
+        where: {
+          shopId,
+          tableNumber: { not: null },
+          NOT: { tableNumber: { in: ['COUNTER', 'TAKEAWAY'] } },
+          createdAt: { gte: startOfToday },
+        },
+      }),
       prisma.qrScan.count({ where: { shopId, createdAt: { gte: startOfWeek } } }),
       prisma.qrScan.count({ where: { shopId, createdAt: { gte: startOfMonth } } }),
       prisma.qrScan.groupBy({
@@ -208,6 +217,8 @@ export class AdminService {
       });
     }
 
+    const diningScans = tables.reduce((sum, t) => sum + t.scans, 0);
+
     return {
       shop: {
         id: shop.id,
@@ -220,11 +231,12 @@ export class AdminService {
       summary: {
         totalScans,
         scansToday,
+        tableScansToday,
         scansWeek,
         scansMonth,
         counterScans,
         counterPercentage: totalScans > 0 ? Math.round((counterScans / totalScans) * 100) : 0,
-        diningScans: totalScans - counterScans,
+        diningScans,
       },
       tables,
       recentScans: recentScans.map((s) => ({
